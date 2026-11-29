@@ -12,7 +12,12 @@
 //// page and IDs) but carry no snippet and no highlights. The flag is read
 //// when each hit is built, not stored in the index, so a change applies
 //// from the next search without reindexing (ADR 0017).
+////
+//// An API key limited to some notebooks (ADR 0018) searches only those:
+//// the limit filters candidates before truncation, and each hit is
+//// checked against it again when it's built, like the private flag.
 
+import gleam/bool
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/float
@@ -24,6 +29,7 @@ import gleam/order
 import gleam/result
 import gleam/string
 import libarrie/database.{type Connection}
+import libarrie/domain/api_keys
 import libarrie/domain/context.{type Context}
 import libarrie/domain/error.{type AppError, db}
 import libarrie/domain/processing
@@ -88,7 +94,7 @@ pub fn search(
   account_id: String,
   request: Request,
 ) -> Result(json.Json, AppError) {
-  use results <- result.map(run(ctx, account_id, request))
+  use results <- result.map(run(ctx, account_id, request, api_keys.AllNotebooks))
   let query = string.trim(request.query)
   json.object([
     #("search_mode", json.string(results.search_mode)),
@@ -97,10 +103,13 @@ pub fn search(
   ])
 }
 
+/// `within` is the caller's notebook limit. A requested notebook outside it
+/// matches nothing.
 pub fn run(
   ctx: Context,
   account_id: String,
   request: Request,
+  within within: api_keys.Notebooks,
 ) -> Result(Results, AppError) {
   let query = string.trim(request.query)
   use <- error.guard(
@@ -115,6 +124,9 @@ pub fn run(
     Some(id) -> context.require_uuid(id, fn(id) { Ok(Some(id)) })
     None -> Ok(None)
   })
+  // Both candidate queries bind this one value, so null is bound only for
+  // every notebook with none requested.
+  let notebooks = api_keys.notebooks_parameter(searched_notebooks(within, notebook_id))
   // The query uses the active release's own configuration: its model for
   // the embedding and its normalization for lexical matching. A release
   // whose model is no longer callable is searched by words only. Embed
@@ -161,7 +173,7 @@ pub fn run(
     let #(release_id, configuration_id) = release
     use lexical <- result.try(case normalized {
       "" -> Ok([])
-      _ -> lexical(tx, account_id, release_id, notebook_id, normalized)
+      _ -> lexical(tx, account_id, release_id, notebooks, normalized)
     })
     use #(semantic, mode) <- result.try(case query_vector, configuration_id == release_configuration.id {
       Ok(vector), True -> {
@@ -170,7 +182,7 @@ pub fn run(
           account_id,
           release_id,
           configuration_id,
-          notebook_id,
+          notebooks,
           vector,
         ))
         Ok(#(rows, "hybrid"))
@@ -179,8 +191,9 @@ pub fn run(
     })
     let fused = fuse(lexical, semantic) |> list.take(request.limit)
     use hits <- result.try(list.try_map(fused, fn(entry) {
-      hit(tx, account_id, release_id, entry, query)
+      hit(tx, account_id, release_id, entry, query, within)
     }))
+    let hits = option.values(hits)
     // A migration to a new search model is in progress for this account
     // (results come from the current release until cutover), or some pages
     // were stored for word search only.
@@ -200,6 +213,24 @@ pub fn run(
   })
 }
 
+/// The notebooks a search looks in: the requested one, narrowed to the
+/// caller's limit `within`, or else the limit itself. A requested notebook
+/// outside the limit leaves nothing to search, so a caller that skips
+/// resolving the notebook against the limit still can't widen it.
+pub fn searched_notebooks(
+  within: api_keys.Notebooks,
+  requested: Option(String),
+) -> api_keys.Notebooks {
+  case requested {
+    Some(id) ->
+      case api_keys.reaches(within, id) {
+        True -> api_keys.OnlyNotebooks([id])
+        False -> api_keys.OnlyNotebooks([])
+      }
+    None -> within
+  }
+}
+
 const visible_cte = "with visible as (
     select srp.page_id, srp.index_generation_id
     from search_release_pages srp
@@ -207,13 +238,13 @@ const visible_cte = "with visible as (
       and p.visibility = 'active'
     join notebooks n on n.id = p.notebook_id and n.deleted_at is null
     where srp.account_id = $1::uuid and srp.release_id = $2::uuid
-      and ($3::uuid is null or p.notebook_id = $3::uuid))"
+      and ($3::uuid[] is null or p.notebook_id = any($3::uuid[])))"
 
 fn lexical(
   tx: Connection,
   account_id: String,
   release_id: String,
-  notebook_id: Option(String),
+  notebooks: database.Value,
   normalized: String,
 ) -> Result(List(Candidate), AppError) {
   use _ <- db(database.execute(
@@ -247,7 +278,7 @@ fn lexical(
     [
       database.text(account_id),
       database.text(release_id),
-      database.nullable_text(notebook_id),
+      notebooks,
       database.text(normalized),
       database.text("%" <> escape_like(normalized) <> "%"),
       database.int(candidate_limit),
@@ -262,7 +293,7 @@ fn semantic(
   account_id: String,
   release_id: String,
   configuration_id: String,
-  notebook_id: Option(String),
+  notebooks: database.Value,
   vector: List(Float),
 ) -> Result(List(Candidate), AppError) {
   use rows <- db(database.query(
@@ -281,7 +312,7 @@ fn semantic(
     [
       database.text(account_id),
       database.text(release_id),
-      database.nullable_text(notebook_id),
+      notebooks,
       database.text(processing.vector_literal(vector)),
       database.text(configuration_id),
       database.int(candidate_limit),
@@ -350,32 +381,42 @@ pub fn fuse(lexical: List(Candidate), semantic: List(Candidate)) -> List(Fused) 
   })
 }
 
-fn hit(
+/// The hit for a fused entry, or `None` once its page has left the notebooks
+/// `within` reaches.
+pub fn hit(
   tx: Connection,
   account_id: String,
   release_id: String,
   entry: Fused,
   query: String,
-) -> Result(Hit, AppError) {
+  within: api_keys.Notebooks,
+) -> Result(Option(Hit), AppError) {
   // The snippet's text comes from the candidate queries, and this statement
-  // reads the page's current notebook and its private flag after them. So
-  // text indexed after a privacy change can't go out with an older flag. A
-  // later change, such as batching these lookups, must not read the flags
-  // before the candidate queries (ADR 0017).
+  // reads the page's current notebook, its private flag and whether the
+  // caller's limit still reaches it after them. So text indexed after a
+  // privacy change can't go out with an older flag, and a page moved out of
+  // the limit is dropped. A later change, such as batching these lookups,
+  // must not read the flags or the limit before the candidate queries
+  // (ADR 0017, ADR 0018).
   use row <- error.found(database.query_one(
     tx,
     "select p.id::text, p.page_number, n.id::text, n.name, g.revision_id::text,
        g.transcript_revision_id::text, g.id::text,
        r.selected_transcript_revision_id is distinct from g.transcript_revision_id
          or p.active_revision_id is distinct from g.revision_id,
-       n.private
+       n.private, $4::uuid[] is null or n.id = any($4::uuid[])
      from pages p
      join notebooks n on n.id = p.notebook_id
      join search_release_pages srp on srp.page_id = p.id and srp.release_id = $3::uuid
      join index_generations g on g.id = srp.index_generation_id
      left join page_revisions r on r.id = p.active_revision_id
      where p.account_id = $1::uuid and p.id = $2::uuid",
-    [database.text(account_id), database.text(entry.page_id), database.text(release_id)],
+    [
+      database.text(account_id),
+      database.text(entry.page_id),
+      database.text(release_id),
+      api_keys.notebooks_parameter(within),
+    ],
     {
       use page_id <- decode.field(0, decode.string)
       use number <- decode.field(1, decode.int)
@@ -386,6 +427,7 @@ fn hit(
       use generation_id <- decode.field(6, decode.string)
       use pending <- decode.field(7, decode.bool)
       use private <- decode.field(8, decode.bool)
+      use reached <- decode.field(9, decode.bool)
       decode.success(#(
         page_id,
         number,
@@ -396,6 +438,7 @@ fn hit(
         generation_id,
         pending,
         private,
+        reached,
       ))
     },
   ))
@@ -409,7 +452,9 @@ fn hit(
     generation_id,
     pending,
     private,
+    reached,
   ) = row
+  use <- bool.guard(!reached, Ok(None))
   // A private notebook's text is never built into a snippet.
   let snippet = case private {
     True -> None
@@ -420,7 +465,7 @@ fn hit(
     True, False -> "lexical"
     _, _ -> "semantic"
   }
-  Ok(Hit(
+  Ok(Some(Hit(
     page_id:,
     revision_id:,
     transcript_revision_id: transcript_id,
@@ -431,7 +476,7 @@ fn hit(
     page_number: number,
     snippet:,
     match_kind:,
-  ))
+  )))
 }
 
 fn hit_json(hit: Hit, query: String) -> json.Json {

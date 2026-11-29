@@ -166,6 +166,25 @@ pub fn list(
   Ok(rows)
 }
 
+/// The active notebooks among `ids`, ordered by ID, like `list`.
+pub fn among(
+  conn: Connection,
+  account_id: String,
+  ids: List(String),
+  limit: Int,
+) -> Result(List(Notebook), AppError) {
+  use rows <- db(database.query(
+    conn,
+    select_notebook
+      <> " where n.account_id = $1::uuid and n.deleted_at is null
+           and n.id = any($2::uuid[])
+         order by n.id limit $3",
+    [database.text(account_id), database.text_array(ids), database.int(limit)],
+    decoder(),
+  ))
+  Ok(rows)
+}
+
 pub fn list_trashed(
   conn: Connection,
   account_id: String,

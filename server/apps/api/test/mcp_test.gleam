@@ -26,6 +26,7 @@ import libarrie/domain/api_keys
 import libarrie/domain/moderation
 import libarrie/domain/notebooks
 import libarrie/domain/pages
+import libarrie/domain/search
 import libarrie/domain/settings
 import libarrie/integrations/identity
 import libarrie/mcp
@@ -202,7 +203,8 @@ fn person_with_notes(app: router.App) -> Person {
   let user_id =
     support.sql_str(app, "select user_id::text from identities where subject = $1", [subject])
   let assert Ok(Some(principal)) = accounts.by_user(app.ctx.db, user_id)
-  let assert Ok(#(_, key)) = api_keys.create(app.ctx, principal, "Test agent")
+  let assert Ok(#(_, key)) =
+    api_keys.create(app.ctx, principal, "Test agent", api_keys.Never, api_keys.AllNotebooks)
   Person(subject:, token:, user_id:, key:, page_id:)
 }
 
@@ -256,7 +258,8 @@ pub fn an_agent_searches_and_reads_pages_with_an_api_key_test() {
   let assert Ok(tools) = listed
   // A new tool or resource that returns note content (text, snippets or page
   // images, including thumbnails and image URLs) must honor `private` and
-  // needs a privacy test (ADR 0017).
+  // needs a privacy test (ADR 0017). Every new tool must also see only the
+  // notebooks a limited key reaches, and needs a test of that (ADR 0018).
   let assert ["get_me", "get_text", "search"] =
     list.map(tools.tools, fn(t) { t.name }) |> list.sort(string.compare)
   let assert #(me, False) = call(c, "get_me", [])
@@ -841,13 +844,14 @@ pub fn transcript_text_rechecks_privacy_test() {
   let assert Ok([field_notes]) = notebooks.named(db, account, "Field Notes")
   let assert Ok(page) = pages.by_number(db, account, field_notes.id, 1)
   let assert Ok(pages.Transcribed("Met Grace Hopper about the compiler budget")) =
-    pages.transcript_text(db, account, page)
+    pages.transcript_text(db, account, page, within: api_keys.AllNotebooks)
   support.raise_limits(app, ada.token)
   let journal = support.notebook(app, ada.token, "Journal")
   support.set_private(app, ada.token, journal, True)
   // Made private after the lookup.
   support.set_private(app, ada.token, field_notes.id, True)
-  let assert Ok(pages.InPrivateNotebook("Field Notes")) = pages.transcript_text(db, account, page)
+  let assert Ok(pages.InPrivateNotebook("Field Notes")) =
+    pages.transcript_text(db, account, page, within: api_keys.AllNotebooks)
   support.set_private(app, ada.token, field_notes.id, False)
   // Moved into a private notebook after the lookup.
   let detail = support.call(app, http.Get, "/v1/pages/" <> ada.page_id, ada.token, None, [])
@@ -861,11 +865,13 @@ pub fn transcript_text_rechecks_privacy_test() {
       Some(json.object([#("notebook_id", json.string(journal))])),
       [#("if-match", "\"v" <> int.to_string(version) <> "\"")],
     ).status
-  let assert Ok(pages.InPrivateNotebook("Journal")) = pages.transcript_text(db, account, page)
+  let assert Ok(pages.InPrivateNotebook("Journal")) =
+    pages.transcript_text(db, account, page, within: api_keys.AllNotebooks)
   // A page without a transcript yet, in a public notebook.
   let #(_, _) = support.upload_page(app, ada.token, field_notes.id, 2, Some("Not read yet"), "immediate")
   let assert Ok(fresh) = pages.by_number(db, account, field_notes.id, 2)
-  let assert Ok(pages.NotTranscribed) = pages.transcript_text(db, account, fresh)
+  let assert Ok(pages.NotTranscribed) =
+    pages.transcript_text(db, account, fresh, within: api_keys.AllNotebooks)
 }
 
 pub fn people_manage_api_keys_in_settings_test() {
@@ -877,18 +883,23 @@ pub fn people_manage_api_keys_in_settings_test() {
   let page = web_get(app, "/settings/api-keys", session)
   let assert 200 = page.status
   let assert True = string.contains(simulate.read_body(page), "/mcp")
-  let created = web_post(app, "/settings/api-keys", session, csrf, [#("name", "Laptop")])
+  let created =
+    web_post(app, "/settings/api-keys/create", session, csrf, [
+      #("name", "Laptop"),
+      #("expires_in", "90"),
+      #("notebooks", "all"),
+    ])
   let assert 200 = created.status
   let body = simulate.read_body(created)
   let assert Ok(#(_, rest)) = string.split_once(body, "value=\"lbk_")
   let assert Ok(#(secret, _)) = string.split_once(rest, "\"")
   let key = "lbk_" <> secret
-  let assert Ok(Some(owner)) = api_keys.authenticate(app.ctx.db, key)
-  let assert True = owner == user_id
+  let assert Ok(Some(api_keys.KeyId(found))) = api_keys.authenticate(app.ctx.db, key)
   // The key is never shown again.
   let assert False =
     string.contains(simulate.read_body(web_get(app, "/settings/api-keys", session)), secret)
   let assert Ok([listed]) = api_keys.list(app.ctx.db, user_id)
+  let assert True = found == listed.id
   let assert "Laptop" = listed.name
   let revoked =
     web_post(app, "/settings/api-keys/" <> listed.id <> "/revoke", session, csrf, [])
@@ -900,8 +911,943 @@ pub fn people_manage_api_keys_in_settings_test() {
     "update web_sessions set auth_time = now() - interval '10 minutes' where user_id = $1::uuid",
     [user_id],
   )
-  let assert 403 = web_post(app, "/settings/api-keys", session, csrf, [#("name", "Late")]).status
+  let assert 403 =
+    web_post(app, "/settings/api-keys/create", session, csrf, [
+      #("name", "Late"),
+      #("expires_in", "90"),
+      #("notebooks", "all"),
+    ]).status
   let assert Ok([]) = api_keys.list(app.ctx.db, user_id)
+}
+
+// API key expiry and notebook limits (ADR 0018) -----------------------------------------
+
+/// Create a key the way the settings form does, through `api_keys.create`.
+fn create_key(
+  app: router.App,
+  user_id: String,
+  name: String,
+  expiry: api_keys.Expiry,
+  notebooks: api_keys.Notebooks,
+) -> #(api_keys.ApiKey, String) {
+  let assert Ok(Some(principal)) = accounts.by_user(app.ctx.db, user_id)
+  let assert Ok(created) = api_keys.create(app.ctx, principal, name, expiry, notebooks)
+  created
+}
+
+fn expire(app: router.App, key_id: String) -> Nil {
+  support.sql(
+    app,
+    "update api_keys set expires_at = now() - interval '1 second' where id = $1::uuid",
+    [key_id],
+  )
+}
+
+/// The ID of the person's one active notebook with this name.
+fn notebook_named(app: router.App, person: Person, name: String) -> String {
+  let account = support.account_id(app, person.token)
+  let assert Ok([notebook]) = notebooks.named(app.ctx.db, account, name)
+  notebook.id
+}
+
+/// A new notebook whose page 1 says `text`, once the worker has run.
+fn notebook_with_page(app: router.App, token: String, name: String, text: String) -> String {
+  let notebook = support.notebook(app, token, name)
+  let #(_, _) = support.upload_page(app, token, notebook, 1, Some(text), "immediate")
+  notebook
+}
+
+fn move_page(app: router.App, token: String, page_id: String, notebook_id: String) -> Nil {
+  let detail = support.call(app, http.Get, "/v1/pages/" <> page_id, token, None, [])
+  let version = support.get(detail, ["page", "version"], decode.int)
+  let assert 200 =
+    support.call(
+      app,
+      http.Patch,
+      "/v1/pages/" <> page_id,
+      token,
+      Some(json.object([#("notebook_id", json.string(notebook_id))])),
+      [#("if-match", "\"v" <> int.to_string(version) <> "\"")],
+    ).status
+  Nil
+}
+
+/// The notebook IDs of a search's results, sorted.
+fn result_notebooks(structured: Option(Value)) -> List(String) {
+  search_results(structured)
+  |> list.map(fn(result) { result.0 })
+  |> list.sort(string.compare)
+}
+
+/// The names an unknown-notebook error lists, sorted.
+fn listed_names(text: String) -> List(String) {
+  let assert Ok(#(_, names)) = string.split_once(text, "The notebooks are: ")
+  names
+  |> string.drop_end(1)
+  |> string.split(", ")
+  |> list.map(fn(name) { name |> string.drop_start(1) |> string.drop_end(1) })
+  |> list.sort(string.compare)
+}
+
+/// The IDs an ambiguous-name error lists, sorted.
+fn listed_ids(text: String) -> List(String) {
+  let assert Ok(#(_, ids)) = string.split_once(text, "Use one of these IDs instead: ")
+  ids |> string.drop_end(1) |> string.split(", ") |> list.sort(string.compare)
+}
+
+const get_me_call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_me\",\"arguments\":{}}}"
+
+/// Open a 2025-11-25 session over plain HTTP; returns its ID.
+fn open_session(url: String, credential: String) -> String {
+  let initialized =
+    rpc(
+      url,
+      credential,
+      None,
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\""
+        <> jsonrpc.legacy_protocol_version
+        <> "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}",
+    )
+  let assert 200 = initialized.status
+  let assert Ok(session) = response.get_header(initialized, "mcp-session-id")
+  let assert 202 =
+    rpc(url, credential, Some(session), "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").status
+  session
+}
+
+/// A 2026-07-28 request over plain HTTP. That protocol has no sessions.
+fn modern_rpc(url: String, credential: String, body: String) -> response.Response(String) {
+  let assert Ok(req) = request.to(url)
+  let assert Ok(resp) =
+    req
+    |> request.set_method(http.Post)
+    |> request.set_header("content-type", "application/json")
+    |> request.set_header("accept", "application/json, text/event-stream")
+    |> request.set_header("authorization", "Bearer " <> credential)
+    |> request.set_header("mcp-protocol-version", jsonrpc.latest_protocol_version)
+    |> request.set_body(body)
+    |> httpc.send
+  resp
+}
+
+/// One key's row in the key list, found by its revoke form.
+fn key_row(body: String, key_id: String) -> String {
+  let assert Ok(row) =
+    string.split(body, "<tr>")
+    |> list.find(fn(row) {
+      string.contains(row, "action=\"/settings/api-keys/" <> key_id <> "/revoke\"")
+    })
+  let assert Ok(#(row, _)) = string.split_once(row, "</tr>")
+  row
+}
+
+/// The cells of one key's row: Name, Key, Notebooks, Created, Expires, Last
+/// used and the revoke form. A check of the whole page can't stand in for
+/// them: an unused key's Last used also says "Never", a key's Created date
+/// can match its Expires one, and the create form repeats every notebook's
+/// name.
+fn key_cells(body: String, key_id: String) -> List(String) {
+  let assert [_, ..cells] = string.split(key_row(body, key_id), "<td")
+  list.map(cells, fn(cell) {
+    let assert Ok(#(_, content)) = string.split_once(cell, ">")
+    let assert Ok(#(content, _)) = string.split_once(content, "</td>")
+    content
+  })
+}
+
+/// The new-key card on its own. The key's row repeats its expiry date, so
+/// only the card can show what the card says.
+fn new_key_card(body: String) -> String {
+  let assert Ok(#(_, card)) = string.split_once(body, "id=\"new-key\"")
+  let assert Ok(#(card, _)) = string.split_once(card, "</section>")
+  card
+}
+
+/// The create form on its own.
+fn create_form(body: String) -> String {
+  let assert Ok(#(_, form)) =
+    string.split_once(body, "action=\"/settings/api-keys/create\"")
+  let assert Ok(#(form, _)) = string.split_once(form, "</form>")
+  form
+}
+
+/// A notebook's checkbox and label in the create form.
+fn notebook_choice(form: String, notebook_id: String) -> String {
+  let assert Ok(#(_, choice)) =
+    string.split_once(form, "value=\"" <> notebook_id <> "\"")
+  let assert Ok(#(choice, _)) = string.split_once(choice, "</label>")
+  choice
+}
+
+fn created_on(app: router.App, token: String, notebook_id: String) -> String {
+  support.call(app, http.Get, "/v1/notebooks/" <> notebook_id, token, None, [])
+  |> support.str(["created_at"])
+  |> string.slice(0, 10)
+}
+
+pub fn the_create_form_offers_expiry_and_notebooks_test() {
+  let app = support.app()
+  let ada = person_with_notes(app)
+  let field_notes = notebook_named(app, ada, "Field Notes")
+  support.raise_limits(app, ada.token)
+  // The same name, ignoring case, with no pages.
+  let twin = support.notebook(app, ada.token, "field notes")
+  let diary = support.notebook(app, ada.token, "Diary")
+  support.set_private(app, ada.token, diary, True)
+  let trashed = support.notebook(app, ada.token, "Old")
+  let assert 202 =
+    support.call(app, http.Delete, "/v1/notebooks/" <> trashed, ada.token, None, []).status
+  let #(session, _) = web_test.sign_in(app, ada.subject)
+  let form = create_form(simulate.read_body(web_get(app, "/settings/api-keys", session)))
+  // Every expiry, counted in days, with 90 chosen.
+  let assert True =
+    string.contains(
+      form,
+      "<select id=\"key-expires\" name=\"expires_in\"><option value=\"7\">7 days</option><option value=\"30\">30 days</option><option selected value=\"90\">90 days</option><option value=\"365\">1 year</option><option value=\"never\">Never</option></select>",
+    )
+  // All notebooks by default, or a choice among those outside the trash.
+  let assert True =
+    string.contains(form, "<input checked name=\"notebooks\" type=\"radio\" value=\"all\">")
+  let assert True =
+    string.contains(form, "<input name=\"notebooks\" type=\"radio\" value=\"chosen\">")
+  let assert False = string.contains(form, trashed)
+  let assert True = string.contains(form, "type=\"checkbox\" value=\"" <> field_notes <> "\"")
+  let assert True = string.contains(form, "type=\"checkbox\" value=\"" <> twin <> "\"")
+  let assert True = string.contains(form, "type=\"checkbox\" value=\"" <> diary <> "\"")
+  // Same-named notebooks can be told apart; the private one is labeled.
+  let assert True =
+    string.contains(
+      notebook_choice(form, field_notes),
+      "Field Notes (1 page, created " <> created_on(app, ada.token, field_notes) <> ")",
+    )
+  let assert True =
+    string.contains(
+      notebook_choice(form, twin),
+      "field notes (0 pages, created " <> created_on(app, ada.token, twin) <> ")",
+    )
+  let private = notebook_choice(form, diary)
+  let assert True = string.contains(private, "<span class=\"badge muted\">Private</span>")
+  let assert False = string.contains(private, "page")
+  let assert False = string.contains(private, "created")
+}
+
+pub fn keys_expire_after_the_chosen_period_test() {
+  let app = support.app()
+  let subject = "keys-" <> support.random_id()
+  let #(session, csrf) = web_test.sign_in(app, subject)
+  let user_id =
+    support.sql_str(app, "select user_id::text from identities where subject = $1", [subject])
+  list.each([#("7", Some(7)), #("30", Some(30)), #("90", Some(90)), #("365", Some(365)), #("never", None)], fn(choice) {
+    let #(value, days) = choice
+    let name = "Expires " <> value
+    let created =
+      web_post(app, "/settings/api-keys/create", session, csrf, [
+        #("name", name),
+        #("expires_in", value),
+        #("notebooks", "all"),
+      ])
+    let assert 200 = created.status
+    let card = new_key_card(simulate.read_body(created))
+    let key_id =
+      support.sql_str(app, "select id::text from api_keys where user_id = $1::uuid and name = $2", [user_id, name])
+    case days {
+      Some(days) -> {
+        let seconds =
+          support.sql_int(
+            app,
+            "select extract(epoch from expires_at - created_at)::int from api_keys where id = $1::uuid",
+            [key_id],
+          )
+        let assert True = seconds == days * 86_400
+        let expires_at =
+          support.sql_str(app, "select rfc3339(expires_at) from api_keys where id = $1::uuid", [key_id])
+        let assert True =
+          string.contains(card, "Expires on " <> string.slice(expires_at, 0, 10) <> ".")
+      }
+      None -> {
+        let assert 1 =
+          support.sql_int(app, "select (expires_at is null)::int from api_keys where id = $1::uuid", [key_id])
+        let assert True = string.contains(card, "Never expires.")
+      }
+    }
+  })
+}
+
+pub fn the_create_form_validates_its_choices_test() {
+  let app = support.app()
+  let ada = person_with_notes(app)
+  let bea = person_with_notes(app)
+  let own = notebook_named(app, ada, "Field Notes")
+  let theirs = notebook_named(app, bea, "Field Notes")
+  support.raise_limits(app, ada.token)
+  let trashed = support.notebook(app, ada.token, "Old")
+  let assert 202 =
+    support.call(app, http.Delete, "/v1/notebooks/" <> trashed, ada.token, None, []).status
+  // Only the keys this test creates.
+  let assert Ok([existing]) = api_keys.list(app.ctx.db, ada.user_id)
+  let assert Ok(_) = api_keys.revoke(app.ctx, ada.user_id, existing.id)
+  let #(session, csrf) = web_test.sign_in(app, ada.subject)
+  let create = fn(fields) {
+    web_post(app, "/settings/api-keys/create", session, csrf, [#("name", "Agent"), ..fields])
+  }
+  let refused = fn(fields) {
+    let reply = create(fields)
+    let assert 422 = reply.status
+    let assert Ok([]) = api_keys.list(app.ctx.db, ada.user_id)
+    let body = simulate.read_body(reply)
+    let assert True = string.contains(body, "class=\"alert danger\"")
+    body
+  }
+  // Only the offered expiries.
+  list.each([[#("expires_in", "14")], [#("expires_in", "0")], [#("expires_in", "forever")], [#("expires_in", "")], []], fn(expiry) {
+    let body = refused([#("notebooks", "all"), ..expiry])
+    let assert True = string.contains(body, "Choose when the key expires")
+  })
+  let assert Ok(Some(principal)) = accounts.by_user(app.ctx.db, ada.user_id)
+  let assert Error(refusal) =
+    api_keys.create(app.ctx, principal, "Agent", api_keys.ExpiresInDays(14), api_keys.AllNotebooks)
+  let assert 422 = refusal.status
+  // Only notebooks of the account outside the trash, and a clear choice.
+  let chosen = fn(ids) {
+    [#("expires_in", "30"), #("notebooks", "chosen"), ..list.map(ids, fn(id) { #("notebook_id", id) })]
+  }
+  list.each(
+    [
+      chosen([]),
+      chosen([support.uuid()]),
+      chosen([theirs]),
+      chosen([own, theirs]),
+      chosen([trashed]),
+      chosen(["not-a-uuid"]),
+      [#("expires_in", "30"), #("notebooks", "all"), #("notebook_id", own)],
+      [#("expires_in", "30"), #("notebook_id", own)],
+      [#("expires_in", "30"), #("notebooks", "some"), #("notebook_id", own)],
+    ],
+    fn(fields) { refused(fields) },
+  )
+  // A refused form keeps the owner's choices.
+  let form =
+    create_form(refused([#("expires_in", "365"), #("notebooks", "all"), #("notebook_id", own)]))
+  let assert True = string.contains(form, "name=\"name\" placeholder=\"For example: Claude on my laptop\" required value=\"Agent\"")
+  let assert True = string.contains(form, "<option selected value=\"365\">1 year</option>")
+  let assert True =
+    string.contains(form, "<input checked name=\"notebooks\" type=\"radio\" value=\"all\">")
+  let assert True =
+    string.contains(form, "<input checked name=\"notebook_id\" type=\"checkbox\" value=\"" <> own <> "\">")
+  // An expiry it doesn't offer falls back to the default.
+  let form = create_form(refused([#("expires_in", "14"), #("notebooks", "all")]))
+  let assert True = string.contains(form, "<option selected value=\"90\">90 days</option>")
+  // A notebook ticked twice is chosen once.
+  let assert 200 = create(chosen([own, own])).status
+  let assert 1 =
+    support.sql_int(
+      app,
+      "select count(*)::int from api_key_notebooks n join api_keys k on k.id = n.api_key_id where k.user_id = $1::uuid",
+      [ada.user_id],
+    )
+}
+
+pub fn the_key_list_shows_expiry_and_notebooks_test() {
+  let app = support.app()
+  let ada = person_with_notes(app)
+  let field_notes = notebook_named(app, ada, "Field Notes")
+  let assert Ok([all]) = api_keys.list(app.ctx.db, ada.user_id)
+  support.raise_limits(app, ada.token)
+  let journal = support.notebook(app, ada.token, "Journal")
+  // The same name as the page's notebook, with no pages.
+  let twin = support.notebook(app, ada.token, "Field Notes")
+  let #(session, csrf) = web_test.sign_in(app, ada.subject)
+  let created =
+    web_post(app, "/settings/api-keys/create", session, csrf, [
+      #("name", "Two notebooks"),
+      #("expires_in", "30"),
+      #("notebooks", "chosen"),
+      #("notebook_id", field_notes),
+      #("notebook_id", journal),
+    ])
+  let assert 200 = created.status
+  let assert Ok([_, two]) = api_keys.list(app.ctx.db, ada.user_id)
+  let assert 2 =
+    support.sql_int(app, "select count(*)::int from api_key_notebooks where api_key_id = $1::uuid", [two.id])
+  let #(old, _) =
+    create_key(app, ada.user_id, "Old", api_keys.ExpiresInDays(7), api_keys.OnlyNotebooks([twin]))
+  expire(app, old.id)
+  support.sql(app, "update api_keys set created_at = created_at - interval '3 days' where id = $1::uuid", [old.id])
+  // Expired by database time.
+  let assert Ok(keys) = api_keys.list(app.ctx.db, ada.user_id)
+  let expired = fn(id) {
+    let assert Ok(key) = list.find(keys, fn(key: api_keys.ApiKey) { key.id == id })
+    key.expired
+  }
+  let assert [False, False, True] = list.map([all.id, two.id, old.id], expired)
+  let assert Ok(old) = list.find(keys, fn(key: api_keys.ApiKey) { key.id == old.id })
+  let assert Some(old_expiry) = old.expires_at
+  let assert Some(two_expiry) = two.expires_at
+  let body = simulate.read_body(web_get(app, "/settings/api-keys", session))
+  let notebooks_date = created_on(app, ada.token, field_notes)
+  let twin_date = created_on(app, ada.token, twin)
+  // All notebooks, never expiring.
+  let assert [_, _, notebooks, _, expires, _, _] = key_cells(body, all.id)
+  let assert "All notebooks" = notebooks
+  let assert "Never" = expires
+  // Its two notebooks by name, one shared with another notebook, and a date.
+  let assert [_, _, notebooks, _, expires, _, _] = key_cells(body, two.id)
+  let assert True =
+    notebooks == "Field Notes (1 page, created " <> notebooks_date <> "), Journal"
+  let assert True = expires == string.slice(two_expiry, 0, 10)
+  // Expired, with its own date, not the creation date; the chosen twin's
+  // page count, not the other's.
+  let assert [_, _, notebooks, created_cell, expires, _, _] = key_cells(body, old.id)
+  let assert True = notebooks == "Field Notes (0 pages, created " <> twin_date <> ")"
+  let assert True =
+    expires == "<span class=\"badge danger\">Expired</span> " <> string.slice(old_expiry, 0, 10)
+  let assert True = created_cell != string.slice(old_expiry, 0, 10)
+  // Nothing changes a key after creation: its only form revokes it.
+  list.each([all.id, two.id, old.id], fn(id) {
+    let row = key_row(body, id)
+    let assert [_, _] = string.split(row, "<form")
+    let assert True = string.contains(row, "action=\"/settings/api-keys/" <> id <> "/revoke\"")
+    let assert 404 = web_get(app, "/settings/api-keys/" <> id, session).status
+    let assert 404 = web_post(app, "/settings/api-keys/" <> id, session, csrf, [#("expires_in", "never")]).status
+  })
+}
+
+pub fn expired_keys_are_refused_like_revoked_ones_test() {
+  let app = support.app()
+  let url = serve(app, oauth_config(app))
+  let ada = person_with_notes(app)
+  let assert Ok([key]) = api_keys.list(app.ctx.db, ada.user_id)
+  let last_used = fn() {
+    support.sql_str(app, "select rfc3339(last_used_at) from api_keys where id = $1::uuid", [key.id])
+  }
+  let an_hour_ago = fn() {
+    support.sql(app, "update api_keys set last_used_at = now() - interval '1 hour' where id = $1::uuid", [key.id])
+  }
+  let c = connect(url, ada.key, None)
+  let session = open_session(url, ada.key)
+  let assert 200 = rpc(url, ada.key, Some(session), get_me_call).status
+  // Control: a request with the valid key records its use.
+  an_hour_ago()
+  let assert #(_, False) = call(c, "get_me", [])
+  let assert 1 =
+    support.sql_int(app, "select (last_used_at > now() - interval '1 minute')::int from api_keys where id = $1::uuid", [key.id])
+  an_hour_ago()
+  let before = last_used()
+  expire(app, key.id)
+  // Refused exactly like a revoked key.
+  let #(revoked, revoked_key) =
+    create_key(app, ada.user_id, "Revoked", api_keys.Never, api_keys.AllNotebooks)
+  let assert Ok(_) = api_keys.revoke(app.ctx, ada.user_id, revoked.id)
+  let expired_reply = post(url, Some("Bearer " <> ada.key))
+  let revoked_reply = post(url, Some("Bearer " <> revoked_key))
+  let assert 401 = expired_reply.status
+  let assert 401 = revoked_reply.status
+  let assert True = challenge(expired_reply) == challenge(revoked_reply)
+  let assert True = string.contains(challenge(expired_reply), "error=\"invalid_token\"")
+  // From its first request after expiry, even in a session it opened.
+  let assert 401 = rpc(url, ada.key, Some(session), get_me_call).status
+  let assert 401 = modern_rpc(url, ada.key, get_me_call).status
+  // No refused request records a use.
+  let assert True = last_used() == before
+}
+
+pub fn expired_keys_stay_listed_and_count_test() {
+  let app = support.app()
+  let ada = person_with_notes(app)
+  let field_notes = notebook_named(app, ada, "Field Notes")
+  let #(expired, _) =
+    create_key(app, ada.user_id, "Expired", api_keys.ExpiresInDays(7), api_keys.OnlyNotebooks([field_notes]))
+  expire(app, expired.id)
+  // With person_with_notes's key and this one, 25 keys in all.
+  int.range(from: 1, to: 24, with: Nil, run: fn(_, i) {
+    let _ =
+      create_key(app, ada.user_id, "Key " <> int.to_string(i), api_keys.Never, api_keys.AllNotebooks)
+    Nil
+  })
+  let assert Ok(Some(principal)) = accounts.by_user(app.ctx.db, ada.user_id)
+  let one_more = fn() {
+    api_keys.create(app.ctx, principal, "One more", api_keys.Never, api_keys.AllNotebooks)
+  }
+  let assert Error(full) = one_more()
+  let assert 409 = full.status
+  let assert "too_many_api_keys" = full.code
+  let assert Ok(keys) = api_keys.list(app.ctx.db, ada.user_id)
+  let assert 25 = list.length(keys)
+  let assert Ok(listed) = list.find(keys, fn(key: api_keys.ApiKey) { key.id == expired.id })
+  let assert True = listed.expired
+  // Revoked like any other key.
+  let #(session, csrf) = web_test.sign_in(app, ada.subject)
+  let assert 303 =
+    web_post(app, "/settings/api-keys/" <> expired.id <> "/revoke", session, csrf, []).status
+  let assert Ok(keys) = api_keys.list(app.ctx.db, ada.user_id)
+  let assert False = list.any(keys, fn(key: api_keys.ApiKey) { key.id == expired.id })
+  let assert 0 =
+    support.sql_int(app, "select count(*)::int from api_keys where id = $1::uuid", [expired.id])
+  let assert 0 =
+    support.sql_int(app, "select count(*)::int from api_key_notebooks where api_key_id = $1::uuid", [expired.id])
+  let assert Ok(_) = one_more()
+}
+
+pub fn keys_from_before_the_upgrade_keep_working_test() {
+  let app = support.app()
+  let url = serve(app, oauth_config(app))
+  let ada = person_with_notes(app)
+  support.raise_limits(app, ada.token)
+  let _ = notebook_with_page(app, ada.token, "Journal", "Grace Hopper in the journal")
+  support.drain(app)
+  // As an older build stored it: only the columns it knew, and the plain
+  // SHA-256 of the key.
+  let key = "lbk_" <> support.random_id() <> support.random_id() <> support.random_id()
+  let id = support.uuid()
+  support.sql(
+    app,
+    "insert into api_keys (id, user_id, account_id, name, prefix, key_hash)
+     values ($1::uuid, $2::uuid, $3::uuid, 'Before the upgrade', $4, sha256(convert_to($5, 'UTF8')))",
+    [id, ada.user_id, support.account_id(app, ada.token), string.slice(key, 0, 10), key],
+  )
+  let assert Ok(Some(api_keys.KeyId(found))) = api_keys.authenticate(app.ctx.db, key)
+  let assert True = found == id
+  let assert Ok(keys) = api_keys.list(app.ctx.db, ada.user_id)
+  let assert Ok(api_keys.ApiKey(expires_at: None, expired: False, limited_to: None, ..)) =
+    list.find(keys, fn(key: api_keys.ApiKey) { key.id == id })
+  // It reaches every notebook.
+  let c = connect(url, key, None)
+  let assert #(_, structured, False) = call_full(c, "search", [#("query", VString("Hopper"))])
+  let assert ["Field Notes", "Journal"] =
+    search_results(structured) |> list.map(fn(result) { result.1 }) |> list.sort(string.compare)
+  let assert #(_, False) =
+    call(c, "get_text", [#("notebook", VString("Journal")), #("page", VInt(1))])
+  let assert #(_, False) =
+    call(c, "get_text", [#("notebook", VString("Field Notes")), #("page", VInt(1))])
+  let #(session, _) = web_test.sign_in(app, ada.subject)
+  let assert [_, _, "All notebooks", _, "Never", _, _] =
+    key_cells(simulate.read_body(web_get(app, "/settings/api-keys", session)), id)
+}
+
+pub fn a_limited_key_sees_only_its_notebooks_test() {
+  let app = support.app()
+  let url = serve(app, oauth_config(app))
+  let ada = person_with_notes(app)
+  let fn1 = notebook_named(app, ada, "Field Notes")
+  support.raise_limits(app, ada.token)
+  let diary = notebook_with_page(app, ada.token, "Diary", "Grace Hopper birthday surprise")
+  support.set_private(app, ada.token, diary, True)
+  let journal = notebook_with_page(app, ada.token, "Journal", "Grace Hopper in the journal")
+  let fn2 = notebook_with_page(app, ada.token, "Field Notes", "Grace Hopper second field notes")
+  support.drain(app)
+  let #(_, k) =
+    create_key(app, ada.user_id, "K", api_keys.Never, api_keys.OnlyNotebooks([fn1, diary]))
+  let #(_, k2) =
+    create_key(app, ada.user_id, "K2", api_keys.Never, api_keys.OnlyNotebooks([fn1, fn2]))
+  let #(_, ka) = create_key(app, ada.user_id, "KA", api_keys.Never, api_keys.AllNotebooks)
+  // Created after the keys: five notebooks, the raised limit.
+  let fn3 = notebook_with_page(app, ada.token, "Field Notes", "Grace Hopper third field notes")
+  support.drain(app)
+  let kc = connect(url, k, None)
+  let k2c = connect(url, k2, None)
+  let kac = connect(url, ka, None)
+  let hopper = #("query", VString("Hopper"))
+
+  // Only its notebooks' hits, and privacy still applies to them.
+  let assert #(_, structured, False) = call_full(kc, "search", [hopper])
+  let assert True =
+    result_notebooks(structured) == list.sort([fn1, diary], string.compare)
+  let assert Ok(#(_, "Diary", 1, None, _)) =
+    list.find(search_results(structured), fn(result) { result.0 == diary })
+  // Its "Field Notes" is FN1: the other two aren't there to share the name.
+  let assert #(_, structured, False) =
+    call_full(kc, "search", [hopper, #("notebook", VString("Field Notes"))])
+  let assert [#(only, _, _, _, _)] = search_results(structured)
+  let assert True = only == fn1
+  // Every other notebook seems not to exist, by name or ID, and the error
+  // lists only its own notebooks.
+  list.each([VString("Journal"), VString(journal), VString(fn3)], fn(notebook) {
+    let assert #(text, True) = call(kc, "search", [hopper, #("notebook", notebook)])
+    let assert ["Diary", "Field Notes"] = listed_names(text)
+    let assert #(text, True) =
+      call(kc, "get_text", [#("notebook", notebook), #("page", VInt(1))])
+    let assert ["Diary", "Field Notes"] = listed_names(text)
+  })
+  let assert #(text, False) =
+    call(kc, "get_text", [#("notebook", VString("Field Notes")), #("page", VInt(1))])
+  let assert "Met Grace Hopper about the compiler budget" = text
+  let assert #(text, True) =
+    call(kc, "get_text", [#("notebook", VString("Diary")), #("page", VInt(1))])
+  let assert True = string.contains(text, "is a private notebook")
+
+  // Two of its notebooks share a name; the third, outside its limit, doesn't
+  // count.
+  let assert #(text, True) =
+    call(k2c, "search", [hopper, #("notebook", VString("Field Notes"))])
+  let assert True = listed_ids(text) == list.sort([fn1, fn2], string.compare)
+
+  // Notebooks created later stay outside a limit.
+  list.each([kc, k2c], fn(c) {
+    let assert #(_, structured, False) = call_full(c, "search", [hopper])
+    let assert False = list.contains(result_notebooks(structured), fn3)
+    let assert #(text, True) = call(c, "search", [hopper, #("notebook", VString(fn3))])
+    let assert True = string.contains(text, "There is no notebook named")
+  })
+  // But not outside All notebooks.
+  let assert #(_, structured, False) = call_full(kac, "search", [hopper, #("notebook", VString(fn3))])
+  let assert True = result_notebooks(structured) == [fn3]
+  let assert #(text, True) =
+    call(kac, "search", [hopper, #("notebook", VString("Field Notes"))])
+  let assert True = listed_ids(text) == list.sort([fn1, fn2, fn3], string.compare)
+}
+
+/// Like `transcript_text_rechecks_privacy_test`: the page is looked up, and
+/// then it moves out of the limit before the text is read.
+pub fn limits_are_read_when_the_text_is_read_test() {
+  let app = support.app()
+  let url = serve(app, oauth_config(app))
+  let ada = person_with_notes(app)
+  let db = app.ctx.db
+  let account = support.account_id(app, ada.token)
+  let field_notes = notebook_named(app, ada, "Field Notes")
+  support.raise_limits(app, ada.token)
+  let journal = support.notebook(app, ada.token, "Journal")
+  let secret = support.notebook(app, ada.token, "Secret")
+  support.set_private(app, ada.token, secret, True)
+  let within = api_keys.OnlyNotebooks([field_notes])
+  let #(_, key) = create_key(app, ada.user_id, "Field Notes only", api_keys.Never, within)
+  let release =
+    support.sql_str(app, "select active_search_release_id::text from accounts where id = $1::uuid", [account])
+  let entry =
+    search.Fused(
+      page_id: ada.page_id,
+      score: 1.0,
+      best: search.Candidate(
+        passage_id: support.uuid(),
+        page_id: ada.page_id,
+        text: "Met Grace Hopper about the compiler budget",
+        kind: "lexical",
+      ),
+      kinds: ["lexical"],
+    )
+  let assert Ok(page) = pages.by_number(db, account, field_notes, 1)
+  let assert Ok(Some(_)) = search.hit(db, account, release, entry, "Hopper", within)
+  // Moved out of the limit after the lookup.
+  move_page(app, ada.token, ada.page_id, journal)
+  let assert Ok(pages.OutsideLimit) = pages.transcript_text(db, account, page, within: within)
+  let assert Ok(None) = search.hit(db, account, release, entry, "Hopper", within)
+  let assert Ok(Some(_)) = search.hit(db, account, release, entry, "Hopper", api_keys.AllNotebooks)
+  // Into a private notebook outside the limit: outside, so the answer doesn't
+  // name it.
+  move_page(app, ada.token, ada.page_id, secret)
+  let assert Ok(pages.OutsideLimit) = pages.transcript_text(db, account, page, within: within)
+  // Through MCP, the page is gone for the key.
+  let c = connect(url, key, None)
+  let assert #(_, structured, False) = call_full(c, "search", [#("query", VString("Hopper"))])
+  let assert [] = search_results(structured)
+  let assert #(text, True) =
+    call(c, "get_text", [#("notebook", VString("Field Notes")), #("page", VInt(1))])
+  let assert True = string.contains(text, "has no page 1")
+  let assert False = string.contains(text, "Secret")
+}
+
+pub fn sessions_are_bound_to_the_key_test() {
+  let app = support.app()
+  let url = serve(app, oauth_config(app))
+  let ada = person_with_notes(app)
+  let field_notes = notebook_named(app, ada, "Field Notes")
+  support.raise_limits(app, ada.token)
+  let journal = notebook_with_page(app, ada.token, "Journal", "Grace Hopper in the journal")
+  support.drain(app)
+  let #(_, k1) =
+    create_key(app, ada.user_id, "K1", api_keys.Never, api_keys.OnlyNotebooks([field_notes]))
+  let #(_, k2) = create_key(app, ada.user_id, "K2", api_keys.Never, api_keys.AllNotebooks)
+  let assert Ok(config) = settings.load()
+  let token =
+    identity.mint_development_token(
+      "test-dev-secret",
+      config.oidc_issuer,
+      resource,
+      ada.subject,
+      "Ada",
+      support.now_seconds(),
+      3600,
+    )
+  let legacy = Some(jsonrpc.legacy_protocol_version)
+  let hopper = #("query", VString("Hopper"))
+  // On its own session, each credential gets its own reach.
+  let c1 = connect(url, k1, legacy)
+  let assert #(_, structured, False) = call_full(c1, "search", [hopper])
+  let assert True = result_notebooks(structured) == [field_notes]
+  let assert #(text, True) =
+    call(c1, "get_text", [#("notebook", VString("Journal")), #("page", VInt(1))])
+  let assert True = string.contains(text, "There is no notebook named")
+  list.each([k2, token], fn(credential) {
+    let c = connect(url, credential, legacy)
+    let assert #(_, structured, False) = call_full(c, "search", [hopper])
+    let assert True =
+      result_notebooks(structured) == list.sort([field_notes, journal], string.compare)
+    let assert #(_, False) =
+      call(c, "get_text", [#("notebook", VString("Journal")), #("page", VInt(1))])
+  })
+  // No credential of the same user can use another's session.
+  let s1 = open_session(url, k1)
+  let s2 = open_session(url, k2)
+  let st = open_session(url, token)
+  list.each([#(k1, s2), #(k2, s1), #(k1, st), #(token, s1)], fn(pair) {
+    let refused = rpc(url, pair.0, Some(pair.1), get_me_call)
+    let assert 404 = refused.status
+    let assert True = string.contains(refused.body, "Unknown MCP session")
+  })
+  list.each([#(k1, s1), #(k2, s2), #(token, st)], fn(pair) {
+    let assert 200 = rpc(url, pair.0, Some(pair.1), get_me_call).status
+  })
+}
+
+pub fn limits_follow_trash_restore_and_purge_test() {
+  let app = support.app()
+  let url = serve(app, oauth_config(app))
+  let ada = person_with_notes(app)
+  let account = support.account_id(app, ada.token)
+  // L is in K's limit. O stays outside it and matches throughout, so a
+  // widened K would find it.
+  let l = notebook_named(app, ada, "Field Notes")
+  support.raise_limits(app, ada.token)
+  let o = support.notebook(app, ada.token, "Journal")
+  let #(_, o_page) =
+    support.upload_page(app, ada.token, o, 1, Some("Grace Hopper in the journal"), "immediate")
+  support.drain(app)
+  let #(k_key, k) = create_key(app, ada.user_id, "K", api_keys.Never, api_keys.OnlyNotebooks([l]))
+  let #(_, ka) = create_key(app, ada.user_id, "KA", api_keys.Never, api_keys.AllNotebooks)
+  let #(session, _) = web_test.sign_in(app, ada.subject)
+  let run = fn(notebook, limit, within) {
+    let assert Ok(results) =
+      search.run(app.ctx, account, search.Request("Hopper", notebook, limit), within: within)
+    list.map(results.hits, fn(hit: search.Hit) { hit.page_id })
+  }
+  // The limit applies before truncation: with one result, each limit gets
+  // its own page, whichever page ranks first.
+  let assert True = run(None, 1, api_keys.OnlyNotebooks([l])) == [ada.page_id]
+  let assert True = run(None, 1, api_keys.OnlyNotebooks([o])) == [o_page]
+  // A requested notebook is narrowed to the limit, compared in lowercase.
+  let assert [] = run(Some(o), 10, api_keys.OnlyNotebooks([l]))
+  let assert True = run(Some(o), 10, api_keys.AllNotebooks) == [o_page]
+  let assert True =
+    run(Some(string.uppercase(l)), 10, api_keys.OnlyNotebooks([l])) == [ada.page_id]
+  // `hit` would drop O's hits from the first call anyway, so the set the
+  // candidate queries search is checked on its own too.
+  let assert True =
+    search.searched_notebooks(api_keys.OnlyNotebooks([l]), Some(o)) == api_keys.OnlyNotebooks([])
+  let assert True =
+    search.searched_notebooks(api_keys.OnlyNotebooks([l]), Some(l)) == api_keys.OnlyNotebooks([l])
+  let assert True =
+    search.searched_notebooks(api_keys.AllNotebooks, Some(o)) == api_keys.OnlyNotebooks([o])
+  let assert True =
+    search.searched_notebooks(api_keys.OnlyNotebooks([l]), None) == api_keys.OnlyNotebooks([l])
+  let kc = connect(url, k, None)
+  let kac = connect(url, ka, None)
+  let hopper = #("query", VString("Hopper"))
+  let k_finds = fn() {
+    let assert #(_, structured, False) = call_full(kc, "search", [hopper])
+    result_notebooks(structured)
+  }
+  let read_field_notes = fn() {
+    call(kc, "get_text", [#("notebook", VString("Field Notes")), #("page", VInt(1))])
+  }
+  let nothing_widened = fn() {
+    let assert #(_, structured, False) = call_full(kac, "search", [hopper])
+    let assert True = list.contains(result_notebooks(structured), o)
+    let assert True = list.contains(run(None, 10, api_keys.AllNotebooks), o_page)
+  }
+  let k_notebooks = fn() {
+    let assert [_, _, notebooks, ..] =
+      key_cells(simulate.read_body(web_get(app, "/settings/api-keys", session)), k_key.id)
+    notebooks
+  }
+  let no_notebooks = fn(text) {
+    let assert True = string.contains(text, "This account has no notebooks yet.")
+    let assert False = string.contains(text, "Journal")
+  }
+  let assert [found] = k_finds()
+  let assert True = found == l
+
+  // 1. In the trash, L is out of reach, but the list still shows it.
+  let assert 202 =
+    support.call(app, http.Delete, "/v1/notebooks/" <> l, ada.token, None, []).status
+  support.maintain(app, "journal")
+  let assert [] = k_finds()
+  let assert #(text, True) = read_field_notes()
+  no_notebooks(text)
+  nothing_widened()
+  let assert "Field Notes (in trash)" = k_notebooks()
+
+  // 2. Restored, L is back.
+  let assert 202 =
+    support.call(app, http.Post, "/v1/notebooks/" <> l <> "/restore", ada.token, Some(json.object([])), []).status
+  support.maintain(app, "journal")
+  let assert [found] = k_finds()
+  let assert True = found == l
+  let assert #("Met Grace Hopper about the compiler budget", False) = read_field_notes()
+  let assert "Field Notes" = k_notebooks()
+
+  // 3. Purged, L leaves the limit.
+  let assert 202 =
+    support.call(app, http.Delete, "/v1/notebooks/" <> l, ada.token, None, []).status
+  support.maintain(app, "journal")
+  let assert 202 =
+    support.call(
+      app,
+      http.Post,
+      "/v1/trash/purge",
+      ada.token,
+      Some(json.object([#("notebook_ids", json.array([l], json.string))])),
+      [],
+    ).status
+  support.maintain(app, "journal")
+  let assert 0 =
+    support.sql_int(app, "select count(*)::int from notebooks where id = $1::uuid", [l])
+  let assert 0 =
+    support.sql_int(app, "select count(*)::int from api_key_notebooks where notebook_id = $1::uuid", [l])
+  let assert "None" = k_notebooks()
+
+  // 4. K still authenticates, and reaches nothing.
+  let assert #(_, False) = call(kc, "get_me", [])
+  let assert [] = k_finds()
+  let assert #(text, True) = read_field_notes()
+  no_notebooks(text)
+  nothing_widened()
+
+  // 5. An empty limit is never every notebook.
+  let assert [] = run(None, 10, api_keys.OnlyNotebooks([]))
+  let assert True = run(None, 10, api_keys.AllNotebooks) == [o_page]
+}
+
+/// An older build looks keys up by the plain SHA-256 of the key, so it never
+/// finds one created now, and refuses it rather than ignore its limits.
+pub fn new_keys_are_hidden_from_older_builds_test() {
+  let app = support.app()
+  let ada = person_with_notes(app)
+  let assert 0 =
+    support.sql_int(
+      app,
+      "select count(*)::int from api_keys where key_hash = sha256(convert_to($1, 'UTF8'))",
+      [ada.key],
+    )
+  let assert Ok(Some(_)) = api_keys.authenticate(app.ctx.db, ada.key)
+}
+
+/// A form from an older build posts only a name to the old path.
+pub fn old_forms_create_no_keys_test() {
+  let app = support.app()
+  let subject = "keys-" <> support.random_id()
+  let #(session, csrf) = web_test.sign_in(app, subject)
+  let user_id =
+    support.sql_str(app, "select user_id::text from identities where subject = $1", [subject])
+  let notebook = support.notebook(app, support.token_for(subject, 0), "Field Notes")
+  let message =
+    "This form was out of date, so no key was created. Create the key again below."
+  list.each(
+    [
+      [#("name", "Laptop")],
+      [
+        #("name", "Laptop"),
+        #("expires_in", "30"),
+        #("notebooks", "chosen"),
+        #("notebook_id", notebook),
+      ],
+    ],
+    fn(fields) {
+      let reply = web_post(app, "/settings/api-keys", session, csrf, fields)
+      let assert 422 = reply.status
+      let assert Ok([]) = api_keys.list(app.ctx.db, user_id)
+      // This build's form follows the message, keeping the name.
+      let assert Ok(#(_, below)) = string.split_once(simulate.read_body(reply), message)
+      let assert True = string.contains(create_form(below), "required value=\"Laptop\"")
+    },
+  )
+}
+
+pub fn the_create_route_checks_csrf_and_keeps_names_inert_test() {
+  let app = support.app()
+  let subject = "keys-" <> support.random_id()
+  let #(session, csrf) = web_test.sign_in(app, subject)
+  let user_id =
+    support.sql_str(app, "select user_id::text from identities where subject = $1", [subject])
+  let name = "<script>alert(1)</script> hx-get=\"/evil\""
+  let notebook = support.notebook(app, support.token_for(subject, 0), name)
+  let fields = [
+    #("name", "Agent"),
+    #("expires_in", "30"),
+    #("notebooks", "chosen"),
+    #("notebook_id", notebook),
+  ]
+  let post_from = fn(origin, fields) {
+    simulate.request(http.Post, "/settings/api-keys/create")
+    |> simulate.header("cookie", session)
+    |> simulate.header("origin", origin)
+    |> simulate.form_body(fields)
+    |> router.handle(app, _)
+  }
+  let assert 403 = post_from("http://localhost:8080", fields).status
+  let assert 403 = post_from("https://evil.example", [#("csrf_token", csrf), ..fields]).status
+  let assert Ok([]) = api_keys.list(app.ctx.db, user_id)
+  let created = web_post(app, "/settings/api-keys/create", session, csrf, fields)
+  let assert 200 = created.status
+  let body = simulate.read_body(created)
+  let assert False = string.contains(body, "<script>alert")
+  let escaped = "&lt;script&gt;alert(1)&lt;/script&gt; hx-get=&quot;/evil&quot;"
+  let assert Ok([key]) = api_keys.list(app.ctx.db, user_id)
+  // Inside hx-disable, in the notebook choices, the key's row and the card.
+  let inside = fn(opening, closing) {
+    let assert Ok(#(_, container)) = string.split_once(body, opening)
+    let assert Ok(#(container, _)) = string.split_once(container, closing)
+    container
+  }
+  let assert True =
+    string.contains(inside("<div hx-disable>", "</div>"), escaped)
+  let table = inside("<div class=\"table-scroll\" hx-disable>", "</table>")
+  let assert True = string.contains(table, key_row(body, key.id))
+  let assert True = string.contains(key_row(body, key.id), escaped)
+  let assert True =
+    string.contains(inside("<section class=\"card stack\" hx-disable id=\"new-key\">", "</section>"), escaped)
+}
+
+/// `access` reads the key again on every tool call, so a key revoked or
+/// expired since it authenticated reaches nothing.
+pub fn keys_that_vanish_lose_access_test() {
+  let app = support.app()
+  let url = serve(app, oauth_config(app))
+  let ada = person_with_notes(app)
+  let db = app.ctx.db
+  let field_notes = notebook_named(app, ada, "Field Notes")
+  let #(limited, _) =
+    create_key(app, ada.user_id, "Limited", api_keys.Never, api_keys.OnlyNotebooks([field_notes]))
+  let #(expiring, _) =
+    create_key(app, ada.user_id, "Expiring", api_keys.ExpiresInDays(7), api_keys.AllNotebooks)
+  let assert Ok(Some(api_keys.Access(user_id:, notebooks: api_keys.OnlyNotebooks([id])))) =
+    api_keys.access(db, api_keys.KeyId(limited.id))
+  let assert True = user_id == ada.user_id && id == field_notes
+  let assert Ok(Some(api_keys.Access(notebooks: api_keys.AllNotebooks, ..))) =
+    api_keys.access(db, api_keys.KeyId(expiring.id))
+  // A revoked key, limited, leaves no notebook rows behind.
+  let assert Ok(_) = api_keys.revoke(app.ctx, ada.user_id, limited.id)
+  let assert 0 =
+    support.sql_int(app, "select count(*)::int from api_key_notebooks where api_key_id = $1::uuid", [limited.id])
+  let assert Ok(None) = api_keys.access(db, api_keys.KeyId(limited.id))
+  expire(app, expiring.id)
+  let assert Ok(None) = api_keys.access(db, api_keys.KeyId(expiring.id))
+  // Revoked between two calls: the second never runs.
+  let c = connect(url, ada.key, None)
+  let assert #(_, False) = call(c, "get_me", [])
+  let assert Ok(keys) = api_keys.list(db, ada.user_id)
+  let assert Ok(own) = list.find(keys, fn(key: api_keys.ApiKey) { key.name == "Test agent" })
+  let assert Ok(_) = api_keys.revoke(app.ctx, ada.user_id, own.id)
+  let #(_, outcome) =
+    client.call_tool(
+      c,
+      actions.CallToolRequestParams(
+        name: "get_me",
+        arguments: Some(dict.new()),
+        task: None,
+        meta: None,
+      ),
+    )
+  let assert Error(_) = outcome
 }
 
 fn web_get(app: router.App, path: String, session: String) {

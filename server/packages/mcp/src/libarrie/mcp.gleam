@@ -15,6 +15,13 @@
 //// their pages. Their owner keeps that text from agents, so the tools ask
 //// agents not to piece it together from searches (ADR 0017).
 ////
+//// An API key can expire, and can be limited to some of its owner's
+//// notebooks (ADR 0018). An expired key is refused like a revoked one. A
+//// key's principal is the key itself, so a session is bound to the key that
+//// opened it, and each tool call reads the key's limit again. To a limited
+//// key, every other notebook seems not to exist, and every tool must see
+//// only the notebooks its caller reaches.
+////
 //// Sessions (2025-11-25 protocol) and tasks live in Postgres
 //// (gleam_mcp_postgres), so every API replica can serve every client and
 //// sessions survive restarts. All replicas sign request state with the
@@ -121,7 +128,12 @@ pub fn handler(
 
 // Authentication ------------------------------------------------------------------------
 
-/// The user ID for a valid `Authorization` header value.
+/// The MCP principal for a valid `Authorization` header value: `key:` and the
+/// key's ID for an API key, or the user ID for an access token. The SDK binds
+/// a 2025 session to it, so a key's session is bound to that key, and a
+/// token's to its user. That's safe for tokens only while they have no
+/// notebook limit; a token with one would need a principal of its own, as
+/// keys have (ADR 0018).
 fn authenticate(config: Config, header: String) -> Option(String) {
   case string.split_once(string.trim(header), " ") {
     Ok(#(scheme, token)) ->
@@ -136,8 +148,10 @@ fn authenticate(config: Config, header: String) -> Option(String) {
 fn authenticate_token(config: Config, token: String) -> Option(String) {
   case api_keys.is_api_key(token), config.oauth {
     True, _ ->
-      api_keys.authenticate(config.ctx.db, token)
-      |> result.unwrap(None)
+      case api_keys.authenticate(config.ctx.db, token) {
+        Ok(Some(api_keys.KeyId(id))) -> Some(key_principal <> id)
+        _ -> None
+      }
     False, Some(oauth) -> {
       let now =
         timestamp.system_time() |> timestamp.to_unix_seconds_and_nanoseconds
@@ -160,6 +174,10 @@ fn authenticate_token(config: Config, token: String) -> Option(String) {
     False, None -> None
   }
 }
+
+/// Starts the principal of an API key. A user ID, the principal of an access
+/// token, is a UUID, so it never starts with this.
+const key_principal = "key:"
 
 fn challenge(
   config: Config,
@@ -278,14 +296,19 @@ fn new_server(config: Config) -> Server {
   // Every tool or resource that returns note content (text, snippets or page
   // images, including thumbnails and image URLs) must honor a notebook's
   // `private` flag, and MCP never sets `private` or moves pages (ADR 0017).
+  // Every tool must also see only the notebooks its caller reaches (ADR
+  // 0018): it gets a `Caller`, and applies `caller.notebooks` wherever it
+  // resolves, searches, lists or reads a notebook or page.
   |> tool(
+    config,
     "get_me",
     "Get Me",
     "Get the signed-in user's name, email and account status.",
     object_schema([], []),
-    fn(user_id, arguments) { get_me(config, user_id, arguments) },
+    fn(caller, arguments) { get_me(config, caller, arguments) },
   )
   |> tool(
+    config,
     "search",
     "Search Notes",
     "Search the user's notebooks for text, by words and by meaning. "
@@ -304,9 +327,10 @@ fn new_server(config: Config) -> Server {
       ],
       ["query"],
     ),
-    fn(user_id, arguments) { search_tool(config, user_id, arguments) },
+    fn(caller, arguments) { search_tool(config, caller, arguments) },
   )
   |> tool(
+    config,
     "get_text",
     "Get Page Text",
     "Get the transcribed text of one page in a notebook. "
@@ -325,7 +349,7 @@ fn new_server(config: Config) -> Server {
       ],
       ["notebook", "page"],
     ),
-    fn(user_id, arguments) { get_text(config, user_id, arguments) },
+    fn(caller, arguments) { get_text(config, caller, arguments) },
   )
 }
 
@@ -335,13 +359,23 @@ type Arguments =
 type ToolResult =
   Result(actions.CallToolResult, jsonrpc.RpcError)
 
+/// Who a tool call acts for: the user whose notes it reads, and the
+/// notebooks its credential reaches. Tools get only this, never a bare user
+/// ID, so no tool can read notes without the limit (ADR 0018).
+type Caller {
+  Caller(user_id: String, notebooks: api_keys.Notebooks)
+}
+
+/// Register a tool that runs for the request's caller, or is refused like an
+/// unauthenticated call when there's none.
 fn tool(
   server: Server,
+  config: Config,
   name: String,
   title: String,
   description: String,
   input_schema: Value,
-  run: fn(String, Arguments) -> ToolResult,
+  run: fn(Caller, Arguments) -> ToolResult,
 ) -> Server {
   server.register_context_tool_descriptor(
     server,
@@ -363,16 +397,18 @@ fn tool(
       meta: None,
     ),
     fn(server, context, arguments) {
-      case principal(server, context) {
-        Some(user_id) -> run(user_id, arguments)
-        None -> Error(jsonrpc.invalid_params_error("authentication required"))
+      case option.map(principal(server, context), caller(config, _)) {
+        Some(Ok(Some(caller))) -> run(caller, arguments)
+        Some(Error(text)) -> respond(Error(text))
+        Some(Ok(None)) | None ->
+          Error(jsonrpc.invalid_params_error("authentication required"))
       }
     },
   )
 }
 
-/// The authenticated user ID: per request in the 2026 protocol, bound to the
-/// session in the 2025 one.
+/// The principal: per request in the 2026 protocol, bound to the session in
+/// the 2025 one.
 fn principal(server: Server, context: RequestContext) -> Option(String) {
   case context {
     server.ModernRequestContext(principal:, ..) -> principal
@@ -380,6 +416,28 @@ fn principal(server: Server, context: RequestContext) -> Option(String) {
       context.session_id
       |> option.then(server.session_metadata(server, _))
       |> option.then(fn(metadata) { metadata.principal })
+  }
+}
+
+/// The caller for a principal. A key's user and limit are read on every
+/// call, so a trash, restore or purge applies from the next one. `None` for
+/// a key revoked or expired since it authenticated, and for a principal of
+/// an unknown form. An access token reaches every notebook.
+fn caller(config: Config, principal: String) -> Result(Option(Caller), String) {
+  case string.starts_with(principal, key_principal) {
+    True -> {
+      let id = string.drop_start(principal, string.length(key_principal))
+      use access <- result.map(
+        api_keys.access(config.ctx.db, api_keys.KeyId(id))
+        |> result.map_error(message),
+      )
+      option.map(access, fn(access) { Caller(access.user_id, access.notebooks) })
+    }
+    False ->
+      case context.is_uuid(principal) {
+        True -> Ok(Some(Caller(principal, api_keys.AllNotebooks)))
+        False -> Ok(None)
+      }
   }
 }
 
@@ -404,9 +462,9 @@ fn readable(config: Config, user_id: String) -> Result(Principal, String) {
   }
 }
 
-fn get_me(config: Config, user_id: String, _arguments: Arguments) -> ToolResult {
+fn get_me(config: Config, caller: Caller, _arguments: Arguments) -> ToolResult {
   respond({
-    use principal <- result.try(load(config, user_id))
+    use principal <- result.try(load(config, caller.user_id))
     use found <- result.try(
       admin.find_user(config.ctx.db, principal.user_id)
       |> result.map_error(message),
@@ -434,15 +492,17 @@ fn get_me(config: Config, user_id: String, _arguments: Arguments) -> ToolResult 
   })
 }
 
-fn search_tool(config: Config, user_id: String, arguments: Arguments) -> ToolResult {
+fn search_tool(config: Config, caller: Caller, arguments: Arguments) -> ToolResult {
   respond({
     use query <- result.try(required_string(arguments, "query"))
     use notebook <- result.try(optional_argument(arguments, "notebook"))
-    use principal <- result.try(readable(config, user_id))
+    use principal <- result.try(readable(config, caller.user_id))
     let account = principal.account_id
     use notebook <- result.try(case notebook {
       None -> Ok(None)
-      Some(value) -> resolve_notebook(config, account, value) |> result.map(Some)
+      Some(value) ->
+        resolve_notebook(config, account, caller.notebooks, value)
+        |> result.map(Some)
     })
     use _ <- result.try(
       ratelimit.hit(
@@ -463,6 +523,7 @@ fn search_tool(config: Config, user_id: String, arguments: Arguments) -> ToolRes
           notebook_id: option.map(notebook, fn(n: Notebook) { n.id }),
           limit: search_limit,
         ),
+        within: caller.notebooks,
       )
       |> result.map_error(message),
     )
@@ -496,13 +557,18 @@ fn search_tool(config: Config, user_id: String, arguments: Arguments) -> ToolRes
   })
 }
 
-fn get_text(config: Config, user_id: String, arguments: Arguments) -> ToolResult {
+fn get_text(config: Config, caller: Caller, arguments: Arguments) -> ToolResult {
   respond({
     use notebook <- result.try(required_string(arguments, "notebook"))
     use number <- result.try(page_number(arguments))
-    use principal <- result.try(readable(config, user_id))
+    use principal <- result.try(readable(config, caller.user_id))
     let account = principal.account_id
-    use notebook <- result.try(resolve_notebook(config, account, notebook))
+    use notebook <- result.try(resolve_notebook(
+      config,
+      account,
+      caller.notebooks,
+      notebook,
+    ))
     // Refused before the page lookup, so the answer is the same whether or
     // not the page exists.
     use <- bool.guard(notebook.private, Error(private_refusal(notebook.name)))
@@ -510,25 +576,21 @@ fn get_text(config: Config, user_id: String, arguments: Arguments) -> ToolResult
       pages.by_number(config.ctx.db, account, notebook.id, number)
       |> result.map_error(fn(e) {
         case e.status {
-          404 ->
-            "\""
-            <> notebook.name
-            <> "\" has no page "
-            <> int.to_string(number)
-            <> ". It has "
-            <> pages_phrase(notebook.page_count)
-            <> "."
+          404 -> no_page(notebook, number)
           _ -> message(e)
         }
       }),
     )
-    // The text read checks the page's current notebook again, so a privacy
-    // change or a move into a private notebook since the lookup is refused.
+    // The text read checks the page's current notebook again, so a move out
+    // of the caller's limit, a privacy change or a move into a private
+    // notebook since the lookup is refused.
     use text <- result.try(
-      pages.transcript_text(config.ctx.db, account, page)
+      pages.transcript_text(config.ctx.db, account, page, within: caller.notebooks)
       |> result.map_error(message),
     )
     case text {
+      // Answered like a missing page, never naming where it went.
+      pages.OutsideLimit -> Error(no_page(notebook, number))
       pages.InPrivateNotebook(name) -> Error(private_refusal(name))
       pages.NotTranscribed ->
         Error(
@@ -568,6 +630,16 @@ fn private_refusal(name: String) -> String {
   <> "shows which of its pages match."
 }
 
+fn no_page(notebook: Notebook, number: Int) -> String {
+  "\""
+  <> notebook.name
+  <> "\" has no page "
+  <> int.to_string(number)
+  <> ". It has "
+  <> pages_phrase(notebook.page_count)
+  <> "."
+}
+
 fn pages_phrase(count: Int) -> String {
   case count {
     1 -> "1 page"
@@ -575,15 +647,28 @@ fn pages_phrase(count: Int) -> String {
   }
 }
 
-/// A notebook by ID, or by name when the name is unique.
+/// A notebook the caller reaches, by ID, or by name when only one of the
+/// notebooks it reaches has that name. To a limited caller, every other
+/// notebook seems not to exist: it never matches, never makes a name
+/// ambiguous and is never listed.
 fn resolve_notebook(
   config: Config,
   account: String,
+  within: api_keys.Notebooks,
   value: String,
 ) -> Result(Notebook, String) {
   let value = string.trim(value)
+  let reached = fn(notebook: Notebook) { api_keys.reaches(within, notebook.id) }
   let by_id = case uuid.from_string(value) {
-    Ok(_) -> notebooks.get(config.ctx.db, account, value) |> option.from_result
+    Ok(_) ->
+      case notebooks.get(config.ctx.db, account, value) {
+        Ok(notebook) ->
+          case reached(notebook) {
+            True -> Some(notebook)
+            False -> None
+          }
+        Error(_) -> None
+      }
     Error(_) -> None
   }
   case by_id {
@@ -593,11 +678,16 @@ fn resolve_notebook(
         notebooks.named(config.ctx.db, account, value)
         |> result.map_error(message),
       )
-      case matches {
+      case list.filter(matches, reached) {
         [notebook] -> Ok(notebook)
         [] -> {
           let names =
-            notebooks.list(config.ctx.db, account, None, 50)
+            case within {
+              api_keys.AllNotebooks ->
+                notebooks.list(config.ctx.db, account, None, 50)
+              api_keys.OnlyNotebooks(ids) ->
+                notebooks.among(config.ctx.db, account, ids, 50)
+            }
             |> result.unwrap([])
             |> list.map(fn(n) { "\"" <> n.name <> "\"" })
           Error(

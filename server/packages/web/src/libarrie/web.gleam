@@ -480,16 +480,42 @@ fn route(web: Web, req: wisp.Request, s: Session) -> wisp.Response {
       let automatic = deferred.get(web.ctx, account) |> result.map(fn(d) { d.auto_process_deferred }) |> result.unwrap(False)
       ui.page(web, req, shell(req, "Settings", Some(s), "settings"), views.settings_page(ui.theme(req), automatic, s.csrf_token, flash(web, req)), 200)
     }
-    ["settings", "api-keys"], Get -> api_keys_page(web, req, s, None, None, 200)
+    ["settings", "api-keys"], Get ->
+      api_keys_page(web, req, s, None, None, views.default_key_form(), 200)
+    // The create form's action before key expiry and notebook limits (ADR
+    // 0018). A form an older build rendered still posts here, without those
+    // choices, so this creates nothing, whatever the form holds. The page
+    // shows this build's form below the message, keeping the name. It
+    // doesn't say to reload: that would send the POST again.
     ["settings", "api-keys"], Post -> {
       use form <- with_form(web, req, s)
+      api_keys_page(
+        web,
+        req,
+        s,
+        None,
+        Some("This form was out of date, so no key was created. Create the key again below."),
+        views.KeyForm(..views.default_key_form(), name: form_field(form, "name") |> option.unwrap("")),
+        422,
+      )
+    }
+    // Older builds don't route this path, so they answer this form with 404
+    // and never create a key without its limits.
+    ["settings", "api-keys", "create"], Post -> {
+      use form <- with_form(web, req, s)
+      let values = key_form(form)
       case is_recent(s) {
-        False -> api_keys_page(web, req, s, None, None, 403)
+        False -> api_keys_page(web, req, s, None, None, values, 403)
         True ->
-          case api_keys.create(web.ctx, s.principal, form_field(form, "name") |> option.unwrap("")) {
-            // Shown on this response only; a redirect would lose it.
-            Ok(created) -> api_keys_page(web, req, s, Some(created), None, 200)
-            Error(e) -> api_keys_page(web, req, s, None, Some(e.message), e.status)
+          case key_limits(form) {
+            Error(text) -> api_keys_page(web, req, s, None, Some(text), values, 422)
+            Ok(#(expiry, notebooks)) ->
+              case api_keys.create(web.ctx, s.principal, values.name, expiry, notebooks) {
+                // Shown on this response only; a redirect would lose it.
+                Ok(created) ->
+                  api_keys_page(web, req, s, Some(created), None, views.default_key_form(), 200)
+                Error(e) -> api_keys_page(web, req, s, None, Some(e.message), values, e.status)
+              }
           }
       }
     }
@@ -497,7 +523,8 @@ fn route(web: Web, req: wisp.Request, s: Session) -> wisp.Response {
       use _ <- with_form(web, req, s)
       case api_keys.revoke(web.ctx, s.principal.user_id, id) {
         Ok(_) -> ui.redirect(web, req, "/settings/api-keys?done=api_key_revoked")
-        Error(e) -> api_keys_page(web, req, s, None, Some(e.message), e.status)
+        Error(e) ->
+          api_keys_page(web, req, s, None, Some(e.message), views.default_key_form(), e.status)
       }
     }
     ["settings", "processing"], Post -> {
@@ -722,34 +749,85 @@ fn setup(
   }
 }
 
+/// `values` fill the create form: the defaults, or a refused submission.
 fn api_keys_page(
   web: Web,
   req: wisp.Request,
   s: Session,
   created: Option(#(api_keys.ApiKey, String)),
   error: Option(String),
+  values: views.KeyForm,
   status: Int,
 ) -> wisp.Response {
-  case api_keys.list(web.ctx.db, s.principal.user_id) {
-    Ok(keys) ->
+  case
+    api_keys.list(web.ctx.db, s.principal.user_id),
+    notebooks.list(web.ctx.db, s.principal.account_id, None, 100)
+  {
+    Ok(keys), Ok(choices) ->
       ui.page(
         web,
         req,
         shell(req, "API keys", Some(s), "settings"),
         views.api_keys_page(
           keys,
+          choices,
           created,
           web.origin <> settings.mcp_path,
           s.csrf_token,
           is_recent(s),
           error,
+          values,
           flash(web, req),
         ),
         status,
       )
       |> wisp.set_header("cache-control", "no-store")
-    Error(e) -> app_error(web, req, s, e)
+    Error(e), _ | _, Error(e) -> app_error(web, req, s, e)
   }
+}
+
+/// The create-key form's submitted values, to show again if it's refused.
+fn key_form(form: wisp.FormData) -> views.KeyForm {
+  views.KeyForm(
+    name: form_field(form, "name") |> option.unwrap(""),
+    expires_in: form_field(form, "expires_in") |> option.unwrap(""),
+    notebooks: form_field(form, "notebooks") |> option.unwrap(""),
+    notebook_ids: form_notebook_ids(form),
+  )
+}
+
+/// Every ticked `notebook_id`, lowercased. `form_field` keeps only the first.
+fn form_notebook_ids(form: wisp.FormData) -> List(String) {
+  form.values
+  |> list.filter(fn(pair) { pair.0 == "notebook_id" })
+  |> list.map(fn(pair) { string.lowercase(pair.1) })
+}
+
+/// The create-key form's limits (ADR 0018). A missing or unknown value is
+/// refused, never defaulted, and so is "All notebooks" with notebooks ticked,
+/// rather than creating the wider key. `api_keys.create` checks the rest:
+/// the expiry's days and the chosen notebooks.
+fn key_limits(
+  form: wisp.FormData,
+) -> Result(#(api_keys.Expiry, api_keys.Notebooks), String) {
+  use expiry <- result.try(case form_field(form, "expires_in") {
+    Some("never") -> Ok(api_keys.Never)
+    Some(days) ->
+      int.parse(days)
+      |> result.map(api_keys.ExpiresInDays)
+      |> result.replace_error(api_keys.invalid_expiry().message)
+    None -> Error(api_keys.invalid_expiry().message)
+  })
+  use notebooks <- result.try(case form_field(form, "notebooks"), form_notebook_ids(form) {
+    Some("all"), [] -> Ok(api_keys.AllNotebooks)
+    Some("all"), _ ->
+      Error(
+        "You chose All notebooks but also ticked notebooks. To limit the key to the ticked ones, choose Only the notebooks ticked below.",
+      )
+    Some("chosen"), ids -> Ok(api_keys.OnlyNotebooks(ids))
+    _, _ -> Error("Choose whether the key reaches all notebooks or only the ticked ones.")
+  })
+  Ok(#(expiry, notebooks))
 }
 
 fn moderation_permission(action: String) -> admin.Permission {
