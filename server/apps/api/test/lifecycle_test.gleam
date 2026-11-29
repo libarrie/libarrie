@@ -18,6 +18,8 @@ import gleam/option.{None, Some}
 import gleam/string
 import libarrie/api/router
 import libarrie/database
+import libarrie/domain/accounts
+import libarrie/domain/api_keys
 import libarrie/domain/context
 import libarrie/domain/maintenance
 import libarrie/integrations/lifecycle_subscriber
@@ -273,6 +275,15 @@ pub fn account_closure_lifecycle_test() {
   let account = support.account_id(app, token)
   let notebook = support.notebook(app, token, "Closing")
   let _ = processed_page(app, token, notebook, 1, "last words")
+  // A key limited to the notebook: purging the notebook must also remove
+  // the key's row for it (ADR 0018).
+  let user_id =
+    support.sql_str(app, "select user_id::text from identities where subject = $1", [subject])
+  let assert Ok(Some(principal)) = accounts.by_user(app.ctx.db, user_id)
+  let assert Ok(_) =
+    api_keys.create(app.ctx, principal, "Closing agent", api_keys.Never, api_keys.OnlyNotebooks([notebook]))
+  let assert 1 =
+    support.sql_int(app, "select count(*)::int from api_key_notebooks where account_id = $1::uuid", [account])
   let stale = support.token_for(subject, 900)
   let assert 401 = call(app, http.Post, "/v1/account-deletion", stale, Some(json.object([])), []).status
   let scheduled = call(app, http.Post, "/v1/account-deletion", token, Some(json.object([])), [])
@@ -321,6 +332,8 @@ pub fn account_closure_lifecycle_test() {
   support.sql(app, "update jobs set run_after = now() where stage = 'account_purge' and payload->>'account_id' = $1 and state in ('pending', 'retryable')", [account])
   support.drain(app)
   let assert 0 = support.sql_int(app, "select count(*)::int from notebooks where account_id = $1::uuid", [account])
+  let assert 0 =
+    support.sql_int(app, "select count(*)::int from api_key_notebooks where account_id = $1::uuid", [account])
   let assert 0 =
     support.sql_int(app, "select count(*)::int from identities i join accounts a on a.owner_user_id = i.user_id where a.id = $1::uuid", [account])
   let assert True =

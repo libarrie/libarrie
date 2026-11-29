@@ -755,15 +755,41 @@ pub fn settings_page(
   ]
 }
 
+/// The create-key form's values: the defaults, or what a refused
+/// submission held, so fixing a slip doesn't mean starting over.
+pub type KeyForm {
+  KeyForm(
+    name: String,
+    expires_in: String,
+    /// `all` or `chosen`.
+    notebooks: String,
+    notebook_ids: List(String),
+  )
+}
+
+/// An empty create-key form: 90 days and All notebooks.
+pub fn default_key_form() -> KeyForm {
+  KeyForm(
+    name: "",
+    expires_in: int.to_string(api_keys.default_expiry_days),
+    notebooks: "all",
+    notebook_ids: [],
+  )
+}
+
 /// API keys for the MCP server (ADR 0012). `created` is a key just made,
-/// shown this once.
+/// shown this once. `notebooks` are the ones the create form offers. A
+/// key's expiry and notebooks are fixed when it's created, so nothing here
+/// changes them (ADR 0018).
 pub fn api_keys_page(
   keys: List(ApiKey),
+  notebooks: List(Notebook),
   created: Option(#(ApiKey, String)),
   mcp_url: String,
   csrf: String,
   recent: Bool,
   error: Option(String),
+  values: KeyForm,
   message: Option(#(String, String)),
 ) -> List(Element(a)) {
   [
@@ -778,13 +804,28 @@ pub fn api_keys_page(
     },
     case created {
       Some(#(key, secret)) ->
-        html.section([class("card stack"), attribute.id("new-key")], [
+        html.section([class("card stack"), attribute.id("new-key"), attribute("hx-disable", "")], [
           html.h2([], [html.text("Copy your new key")]),
           html.p([], [
             html.text(
               "This is the only time \"" <> key.name
               <> "\" is shown. Store it somewhere safe, like a password manager.",
             ),
+          ]),
+          html.p([], [
+            html.text(case key.limited_to {
+              None -> "It reaches all your notebooks, including ones you create later."
+              Some(chosen) ->
+                "It reaches only these notebooks: "
+                <> string.join(list.map(chosen, chosen_notebook), ", ")
+                <> "."
+            }),
+          ]),
+          html.p([], [
+            html.text(case key.expires_at {
+              Some(at) -> "Expires on " <> string.slice(at, 0, 10) <> "."
+              None -> "Never expires."
+            }),
           ]),
           html.label([attribute.for("new-key-value")], [html.text("API key")]),
           html.input([
@@ -805,6 +846,11 @@ pub fn api_keys_page(
           "Add Libarrie to your agent as a remote MCP server (Streamable HTTP) at this address, and send the key as a bearer token. The agent can search your notes and read page text, except in private notebooks, where its searches show only which pages match. It can't change anything.",
         ),
       ]),
+      html.p([], [
+        html.text(
+          "A key stops working when it expires. A key limited to some notebooks can't see the others. Every key, limited or not, can read your name, email address and account status.",
+        ),
+      ]),
       html.p([], [html.code([], [html.text(mcp_url)])]),
       html.p([], [html.code([], [html.text("Authorization: Bearer lbk_…")])]),
     ]),
@@ -813,13 +859,15 @@ pub fn api_keys_page(
       case keys {
         [] -> html.p([class("muted")], [html.text("You have no API keys.")])
         keys ->
-          html.div([class("table-scroll")], [
+          html.div([class("table-scroll"), attribute("hx-disable", "")], [
             html.table([class("data-table")], [
               html.thead([], [
                 html.tr([], [
                   html.th([attribute("scope", "col")], [html.text("Name")]),
                   html.th([attribute("scope", "col")], [html.text("Key")]),
+                  html.th([attribute("scope", "col")], [html.text("Notebooks")]),
                   html.th([attribute("scope", "col")], [html.text("Created")]),
+                  html.th([attribute("scope", "col")], [html.text("Expires")]),
                   html.th([attribute("scope", "col")], [html.text("Last used")]),
                   html.th([attribute("scope", "col")], [html.span([class("visually-hidden")], [html.text("Actions")])]),
                 ]),
@@ -830,7 +878,25 @@ pub fn api_keys_page(
                   html.tr([], [
                     html.td([], [html.text(key.name)]),
                     html.td([], [html.code([], [html.text(key.prefix <> "…")])]),
+                    html.td([], [
+                      html.text(case key.limited_to {
+                        None -> "All notebooks"
+                        // Every chosen notebook was purged. The key reaches
+                        // none, never every notebook.
+                        Some([]) -> "None"
+                        Some(chosen) -> string.join(list.map(chosen, chosen_notebook), ", ")
+                      }),
+                    ]),
                     html.td([], [html.text(string.slice(key.created_at, 0, 10))]),
+                    html.td([], case key.expires_at, key.expired {
+                      None, _ -> [html.text("Never")]
+                      Some(at), False -> [html.text(string.slice(at, 0, 10))]
+                      // The word says it, not the color alone.
+                      Some(at), True -> [
+                        html.span([class("badge danger")], [html.text("Expired")]),
+                        html.text(" " <> string.slice(at, 0, 10)),
+                      ]
+                    }),
                     html.td([], [
                       html.text(case key.last_used_at {
                         Some(at) -> string.slice(at, 0, 10)
@@ -867,7 +933,7 @@ pub fn api_keys_page(
       False -> reauth_required("create an API key", "/settings/api-keys")
       True ->
         html.form(
-          [attribute.method("post"), attribute.action("/settings/api-keys"), class("card stack")],
+          [attribute.method("post"), attribute.action("/settings/api-keys/create"), class("card stack")],
           [
             ui.csrf_field(csrf),
             html.h2([], [html.text("Create a key")]),
@@ -875,9 +941,21 @@ pub fn api_keys_page(
             html.input([
               attribute.id("key-name"),
               attribute.name("name"),
+              attribute.value(values.name),
               attribute("required", ""),
               attribute("maxlength", "100"),
               attribute("placeholder", "For example: Claude on my laptop"),
+            ]),
+            html.label([attribute.for("key-expires")], [html.text("Expires")]),
+            html.select(
+              [attribute.id("key-expires"), attribute.name("expires_in")],
+              expiry_options(values.expires_in),
+            ),
+            notebook_choices(notebooks, values),
+            html.p([class("muted small")], [
+              html.text(
+                "Privacy still applies inside the notebooks you choose. A key's expiry and notebooks can't be changed later: to change them, create a new key and revoke the old one.",
+              ),
             ]),
             html.div([class("actions")], [
               html.button([attribute.type_("submit"), class("button")], [html.text("Create key")]),
@@ -886,6 +964,117 @@ pub fn api_keys_page(
         )
     },
   ]
+}
+
+/// The create form's expiry choices. A value it doesn't offer, from a
+/// refused submission, falls back to the default.
+fn expiry_options(selected: String) -> List(Element(a)) {
+  let choices =
+    list.map(api_keys.expiry_days, fn(days) {
+      #(int.to_string(days), case days {
+        365 -> "1 year"
+        _ -> int.to_string(days) <> " days"
+      })
+    })
+    |> list.append([#("never", "Never")])
+  let selected = case list.key_find(choices, selected) {
+    Ok(_) -> selected
+    Error(_) -> int.to_string(api_keys.default_expiry_days)
+  }
+  list.map(choices, fn(choice) {
+    html.option(
+      [
+        attribute.value(choice.0),
+        case choice.0 == selected {
+          True -> attribute("selected", "")
+          False -> attribute.none()
+        },
+      ],
+      choice.1,
+    )
+  })
+}
+
+/// The create form's notebooks: All notebooks, or only the ticked ones. The
+/// radio makes the choice explicit, so ticking nothing never means every
+/// notebook. The page runs no script, so every checkbox is always shown. A
+/// notebook whose name another one shares also shows its page count and
+/// creation date, so the owner can tell which one they grant.
+fn notebook_choices(notebooks: List(Notebook), values: KeyForm) -> Element(a) {
+  let radio = fn(value: String, label: String) {
+    html.label([class("choice")], [
+      html.input([
+        attribute.type_("radio"),
+        attribute.name("notebooks"),
+        attribute.value(value),
+        case values.notebooks == value {
+          True -> attribute("checked", "")
+          False -> attribute.none()
+        },
+      ]),
+      html.text(" " <> label),
+    ])
+  }
+  html.fieldset([], [
+    html.legend([], [html.text("Notebooks")]),
+    radio("all", "All notebooks, including ones you create later"),
+    radio("chosen", "Only the notebooks ticked below"),
+    html.div([attribute("hx-disable", "")], list.map(notebooks, fn(nb) {
+      let repeats =
+        list.any(notebooks, fn(other) { other.id != nb.id && same_name(other.name, nb.name) })
+      let label =
+        " " <> nb.name
+        <> case repeats {
+          True -> " (" <> notebook_details(nb.page_count, nb.created_at) <> ")"
+          False -> ""
+        }
+      checkbox(
+        "notebook_id",
+        nb.id,
+        html.span([], case nb.private {
+          True -> [
+            html.text(label <> " "),
+            html.span([class("badge muted")], [html.text("Private")]),
+          ]
+          False -> [html.text(label)]
+        }),
+        list.contains(values.notebook_ids, nb.id),
+        False,
+      )
+    })),
+  ])
+}
+
+/// A notebook a limited key reaches, as the key list and the new-key card
+/// name it.
+fn chosen_notebook(notebook: api_keys.ChosenNotebook) -> String {
+  let details =
+    list.flatten([
+      case notebook.name_repeats {
+        True -> [notebook_details(notebook.page_count, notebook.created_at)]
+        False -> []
+      },
+      case notebook.in_trash {
+        True -> ["in trash"]
+        False -> []
+      },
+    ])
+  notebook.name
+  <> case details {
+    [] -> ""
+    _ -> " (" <> string.join(details, "; ") <> ")"
+  }
+}
+
+/// Tells apart notebooks that share a name.
+fn notebook_details(page_count: Int, created_at: String) -> String {
+  int.to_string(page_count) <> pages_word(page_count) <> ", created " <> string.slice(created_at, 0, 10)
+}
+
+/// Whether two notebook names match as `notebooks.named` compares them:
+/// trimmed and ignoring case.
+fn same_name(a: String, b: String) -> Bool {
+  string.lowercase(string.trim(a)) == string.lowercase(string.trim(b))
 }
 
 // Trash ---------------------------------------------------------------------------------

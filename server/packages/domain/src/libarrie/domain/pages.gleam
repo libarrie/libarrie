@@ -16,6 +16,7 @@ import gleam/set
 import gleam/string
 import libarrie/database.{type Connection}
 import libarrie/domain/accounts
+import libarrie/domain/api_keys
 import libarrie/domain/context.{type Context}
 import libarrie/domain/error.{type AppError, db}
 import libarrie/domain/expiry
@@ -228,22 +229,29 @@ pub type TranscriptText {
   NotTranscribed
   /// The page is in a private notebook now, named here.
   InPrivateNotebook(name: String)
+  /// The page is in a notebook outside the caller's limit now. Which one
+  /// isn't said, so the answer names no notebook outside the limit.
+  OutsideLimit
 }
 
 /// The text of the transcript the lookup selected, unless the page's
-/// current notebook is private. One statement reads the flag and the text,
-/// so a privacy change or a move into a private notebook after the lookup
-/// is refused too (ADR 0017). Unlike the module's other reads, it doesn't
-/// filter by visibility or trash: the lookup already did, and a private
-/// flag counts whatever state its notebook is in now.
+/// current notebook is outside `within`, the caller's notebook limit, or is
+/// private. One statement reads the limit, the flag and the text, so a move
+/// out of the limit, a privacy change or a move into a private notebook
+/// after the lookup is refused too (ADR 0017, ADR 0018). The limit is
+/// checked first, so a page moved into a private notebook outside the limit
+/// doesn't name it. Unlike the module's other reads, it doesn't filter by
+/// visibility or trash: the lookup already did, and the limit and a private
+/// flag count whatever state the notebook is in now.
 pub fn transcript_text(
   conn: Connection,
   account_id: String,
   page: Page,
+  within within: api_keys.Notebooks,
 ) -> Result(TranscriptText, AppError) {
   use row <- db(database.query_one(
     conn,
-    "select n.private, n.name, t.text
+    "select $4::uuid[] is null or n.id = any($4::uuid[]), n.private, n.name, t.text
      from pages p
      join notebooks n on n.id = p.notebook_id
      left join transcript_revisions t
@@ -253,18 +261,21 @@ pub fn transcript_text(
       database.text(account_id),
       database.text(page.id),
       database.nullable_text(page.transcript_revision_id),
+      api_keys.notebooks_parameter(within),
     ],
     {
-      use private <- decode.field(0, decode.bool)
-      use name <- decode.field(1, decode.string)
-      use text <- decode.field(2, decode.optional(decode.string))
-      decode.success(#(private, name, text))
+      use reached <- decode.field(0, decode.bool)
+      use private <- decode.field(1, decode.bool)
+      use name <- decode.field(2, decode.string)
+      use text <- decode.field(3, decode.optional(decode.string))
+      decode.success(#(reached, private, name, text))
     },
   ))
   case row {
-    Some(#(True, name, _)) -> Ok(InPrivateNotebook(name))
-    Some(#(False, _, Some(text))) -> Ok(Transcribed(text))
-    Some(#(False, _, None)) | None -> Ok(NotTranscribed)
+    Some(#(False, _, _, _)) -> Ok(OutsideLimit)
+    Some(#(True, True, name, _)) -> Ok(InPrivateNotebook(name))
+    Some(#(True, False, _, Some(text))) -> Ok(Transcribed(text))
+    Some(#(True, False, _, None)) | None -> Ok(NotTranscribed)
   }
 }
 
