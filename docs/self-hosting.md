@@ -209,6 +209,10 @@ agents the text of private notebooks. The `Caddyfile` is mounted from this
 directory, so changing the version keeps the pause. Keep it until a release
 with private notebooks is back (ADR 0017).
 
+After going back to a release from before API key expiry and notebook
+limits, API keys created since stop working there, so owners create new
+ones (ADR 0018).
+
 Releases before the switch to RustFS bundled SeaweedFS. RustFS can't read
 SeaweedFS's volume, so if you use the bundled store, copy the page images
 across when you upgrade: see `docs/runbooks/seaweedfs-to-rustfs.md`.

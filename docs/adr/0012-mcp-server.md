@@ -25,9 +25,15 @@ Every request needs `Authorization: Bearer` with either of these:
 - **An API key** (`lbk_` followed by 43 random characters). People create
   keys under Settings → API keys:
   - the key is shown once;
-  - only its SHA-256 hash is stored (`api_keys`);
+  - only its SHA-256 hash is stored (`api_keys`), tagged for keys created
+    since ADR 0018;
   - creating a key needs a sign-in within the last five minutes;
-  - each person can have at most 25 keys;
+  - it expires after 7, 30 or 90 days, after 1 year, or never, as chosen
+    when it's created, and an expired key is refused like a revoked one
+    (ADR 0018);
+  - it reaches every notebook, or only the notebooks chosen when it's
+    created (ADR 0018);
+  - each person can have at most 25 keys, expired ones included;
   - revoking deletes the key at once;
   - account purge deletes every key of the account;
   - a key works on `/mcp` only, never on `/v1` or the web app;
@@ -60,9 +66,11 @@ Bearer`**:
 
 gleam_mcp handles the API key and the token through one identity hook
 (`with_identity_authorization`). Libarrie adds the challenge to the SDK's
-401. The authenticated user ID is the MCP principal:
+401. The MCP principal is the key for an API key (`key:` and its ID), and
+the authenticated user ID for an access token (ADR 0018):
 - in the 2026 protocol, it's checked on every request;
-- in the 2025 protocol, it's bound to the session.
+- in the 2025 protocol, it's bound to the session, so a key's session is
+  bound to that key.
 
 ## Sessions and replicas
 
@@ -91,7 +99,9 @@ starts publishing notifications or asking clients for input.
 ## Tools
 
 All three tools are read-only (`readOnlyHint`). They see only the
-authenticated person's notes and never run as tasks.
+authenticated person's notes and never run as tasks. A key limited to some
+notebooks sees only those, and every other notebook seems not to exist to
+it (ADR 0018).
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
@@ -124,5 +134,4 @@ there.
 
 ## Not yet built
 
-- Key expiry and per-key scopes.
 - More tools, such as listing notebooks and pages.

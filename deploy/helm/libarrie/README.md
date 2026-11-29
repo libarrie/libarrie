@@ -157,6 +157,10 @@ release's values wouldn't survive, because `helm rollback` re-applies the
 older chart and values, Ingress included. Keep the block until a release
 with private notebooks is back (ADR 0017).
 
+After going back to a release from before API key expiry and notebook
+limits, API keys created since stop working there, so owners create new
+ones (ADR 0018).
+
 ## Operator commands
 
 The API image runs one-off commands (see "Commands" in `server/README.md`).

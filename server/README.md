@@ -126,7 +126,10 @@ from private notebooks have no snippet, and `get_text` refuses their pages
 (ADR 0017).
 
 Authenticate with an API key, created under Settings → API keys, sent as
-`Authorization: Bearer lbk_…`. For example, with Claude Code:
+`Authorization: Bearer lbk_…`. A key expires after the period chosen when
+it's created (7, 30 or 90 days, 1 year, or never), and it can be limited to
+chosen notebooks. `/mcp` refuses an expired key, and a limited key sees
+only its notebooks (ADR 0018). For example, with Claude Code:
 
 ```sh
 claude mcp add --transport http libarrie https://notes.example.com/mcp \
