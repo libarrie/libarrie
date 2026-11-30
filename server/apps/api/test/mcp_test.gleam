@@ -260,8 +260,24 @@ pub fn an_agent_searches_and_reads_pages_with_an_api_key_test() {
   // images, including thumbnails and image URLs) must honor `private` and
   // needs a privacy test (ADR 0017). Every new tool must also see only the
   // notebooks a limited key reaches, and needs a test of that (ADR 0018).
-  let assert ["get_me", "get_text", "search"] =
-    list.map(tools.tools, fn(t) { t.name }) |> list.sort(string.compare)
+  let assert [
+    "get_adjacent_page",
+    "get_me",
+    "get_text",
+    "list_notebooks",
+    "list_pages",
+    "search",
+  ] = list.map(tools.tools, fn(t) { t.name }) |> list.sort(string.compare)
+  // Every tool only reads, and none runs as a task.
+  list.each(tools.tools, fn(t) {
+    let assert Some(actions.ToolAnnotations(
+      read_only_hint: Some(True),
+      destructive_hint: Some(False),
+      ..,
+    )) = t.annotations
+    let assert Some(actions.ToolExecution(Some(actions.TaskForbidden))) =
+      t.execution
+  })
   let assert #(me, False) = call(c, "get_me", [])
   let assert True = string.contains(me, ada.user_id)
   let assert True = string.contains(me, "\"status\":\"active\"")
@@ -399,6 +415,16 @@ pub fn oauth_access_tokens_need_the_mcp_audience_test() {
   let c = connect(url, token, None)
   let assert #(me, False) = call(c, "get_me", [])
   let assert True = string.contains(me, ada.user_id)
+  // The browsing tools take it too, and a token for the API can't call them.
+  list.each(browse_calls(), fn(tool_call) {
+    let assert #(_, False) = call(c, tool_call.0, tool_call.1)
+    let assert 401 =
+      modern_rpc(url, ada.token, tool_call_body(tool_call.0, tool_call.1)).status
+  })
+  let assert #(_, structured, False) =
+    call_full(c, "get_adjacent_page", adjacent_to_page_2())
+  let assert #(_, 1, "Met Grace Hopper about the compiler budget", _) =
+    page_read(structured)
 }
 
 pub fn revoked_keys_and_blocked_accounts_lose_access_test() {
@@ -411,19 +437,56 @@ pub fn revoked_keys_and_blocked_accounts_lose_access_test() {
   let assert Ok(_) = moderation.block(app.ctx, owner.user_id, ada.user_id, "")
   let assert #(blocked, True) = call(c, "search", [#("query", VString("Hopper"))])
   let assert True = string.contains(blocked, "blocked")
+  list.each(browse_calls(), fn(tool_call) {
+    let assert #(blocked, True) = call(c, tool_call.0, tool_call.1)
+    let assert True = string.contains(blocked, "blocked")
+  })
   let assert #(_, False) = call(c, "get_me", [])
   let assert Ok(_) = moderation.unblock(app.ctx, owner.user_id, ada.user_id)
   let assert #(_, False) = call(c, "search", [#("query", VString("Hopper"))])
+  list.each(browse_calls(), fn(tool_call) {
+    let assert #(_, False) = call(c, tool_call.0, tool_call.1)
+  })
   let assert Ok([key]) = api_keys.list(app.ctx.db, ada.user_id)
   let assert Ok(_) = api_keys.revoke(app.ctx, ada.user_id, key.id)
   let assert 401 = post(url, Some("Bearer " <> ada.key)).status
 }
 
+/// A closed account's notes can't be read here, so every tool but `get_me`
+/// refuses (ADR 0012).
+pub fn closed_accounts_cannot_browse_test() {
+  let app = support.app()
+  let url = serve(app, oauth_config(app))
+  let ada = person_with_notes(app)
+  let c = connect(url, ada.key, None)
+  support.sql(
+    app,
+    "update accounts set status = 'closed' where owner_user_id = $1::uuid",
+    [ada.user_id],
+  )
+  list.each(
+    [
+      #("search", [#("query", VString("Hopper"))]),
+      #("get_text", [#("notebook", VString("Field Notes")), #("page", VInt(1))]),
+      ..browse_calls()
+    ],
+    fn(tool_call) {
+      let assert #(text, True) = call(c, tool_call.0, tool_call.1)
+      let assert "This account is closed." = text
+    },
+  )
+  let assert #(me, False) = call(c, "get_me", [])
+  let assert True = string.contains(me, "\"status\":\"closed\"")
+}
+
 pub fn api_keys_do_not_work_on_the_api_test() {
   let app = support.app()
   let ada = person_with_notes(app)
+  let field_notes = notebook_named(app, ada, "Field Notes")
   let assert 401 = support.call(app, http.Get, "/v1/me", ada.key, None, []).status
   let assert 401 = support.call(app, http.Get, "/v1/notebooks", ada.key, None, []).status
+  let assert 401 =
+    support.call(app, http.Get, "/v1/notebooks/" <> field_notes <> "/pages", ada.key, None, []).status
 }
 
 /// `/v1` returns the text of private pages, so a token for the MCP audience
@@ -443,14 +506,16 @@ pub fn mcp_tokens_do_not_work_on_the_api_test() {
       3600,
     )
   }
+  let field_notes = notebook_named(app, ada, "Field Notes")
   let reads = fn(token) {
     [
       support.call(app, http.Get, "/v1/notebooks", token, None, []).status,
+      support.call(app, http.Get, "/v1/notebooks/" <> field_notes <> "/pages", token, None, []).status,
       support.call(app, http.Get, "/v1/pages/" <> ada.page_id, token, None, []).status,
     ]
   }
-  let assert [200, 200] = reads(mint(config.oidc_audience))
-  let assert [401, 401] = reads(mint(settings.mcp_audience(config)))
+  let assert [200, 200, 200] = reads(mint(config.oidc_audience))
+  let assert [401, 401, 401] = reads(mint(settings.mcp_audience(config)))
 }
 
 /// A development-issuer token whose `aud` is a list.
@@ -1659,10 +1724,20 @@ pub fn limits_follow_trash_restore_and_purge_test() {
   let read_field_notes = fn() {
     call(kc, "get_text", [#("notebook", VString("Field Notes")), #("page", VInt(1))])
   }
+  let k_lists = fn() {
+    let assert #(_, structured, False) = call_full(kc, "list_notebooks", [])
+    notebook_ids(listed_notebooks(structured).0)
+  }
+  let list_field_notes = fn() {
+    call(kc, "list_pages", [#("notebook", VString("Field Notes"))])
+  }
   let nothing_widened = fn() {
     let assert #(_, structured, False) = call_full(kac, "search", [hopper])
     let assert True = list.contains(result_notebooks(structured), o)
     let assert True = list.contains(run(None, 10, api_keys.AllNotebooks), o_page)
+    let assert #(_, structured, False) = call_full(kac, "list_notebooks", [])
+    let assert True =
+      list.contains(notebook_ids(listed_notebooks(structured).0), o)
   }
   let k_notebooks = fn() {
     let assert [_, _, notebooks, ..] =
@@ -1675,6 +1750,8 @@ pub fn limits_follow_trash_restore_and_purge_test() {
   }
   let assert [found] = k_finds()
   let assert True = found == l
+  let assert [listed] = k_lists()
+  let assert True = listed == l
 
   // 1. In the trash, L is out of reach, but the list still shows it.
   let assert 202 =
@@ -1682,6 +1759,9 @@ pub fn limits_follow_trash_restore_and_purge_test() {
   support.maintain(app, "journal")
   let assert [] = k_finds()
   let assert #(text, True) = read_field_notes()
+  no_notebooks(text)
+  let assert [] = k_lists()
+  let assert #(text, True) = list_field_notes()
   no_notebooks(text)
   nothing_widened()
   let assert "Field Notes (in trash)" = k_notebooks()
@@ -1693,6 +1773,9 @@ pub fn limits_follow_trash_restore_and_purge_test() {
   let assert [found] = k_finds()
   let assert True = found == l
   let assert #("Met Grace Hopper about the compiler budget", False) = read_field_notes()
+  let assert [listed] = k_lists()
+  let assert True = listed == l
+  let assert #(_, False) = list_field_notes()
   let assert "Field Notes" = k_notebooks()
 
   // 3. Purged, L leaves the limit.
@@ -1719,6 +1802,9 @@ pub fn limits_follow_trash_restore_and_purge_test() {
   let assert #(_, False) = call(kc, "get_me", [])
   let assert [] = k_finds()
   let assert #(text, True) = read_field_notes()
+  no_notebooks(text)
+  let assert [] = k_lists()
+  let assert #(text, True) = list_field_notes()
   no_notebooks(text)
   nothing_widened()
 
@@ -1858,6 +1944,733 @@ pub fn keys_that_vanish_lose_access_test() {
       ),
     )
   let assert Error(_) = outcome
+}
+
+// Browsing notebooks and pages (libarrie#7) ---------------------------------------------
+
+/// `get_adjacent_page`'s arguments for the page before page 2 of "Field
+/// Notes", which is `person_with_notes`'s page 1.
+fn adjacent_to_page_2() -> List(#(String, Value)) {
+  [
+    #("notebook", VString("Field Notes")),
+    #("page", VInt(2)),
+    #("direction", VString("previous")),
+  ]
+}
+
+/// A call of each browsing tool that succeeds on `person_with_notes`'s notes.
+fn browse_calls() -> List(#(String, List(#(String, Value)))) {
+  [
+    #("list_notebooks", []),
+    #("list_pages", [#("notebook", VString("Field Notes"))]),
+    #("get_adjacent_page", adjacent_to_page_2()),
+  ]
+}
+
+/// A `tools/call` request body, for plain HTTP.
+fn tool_call_body(name: String, arguments: List(#(String, Value))) -> String {
+  json.object([
+    #("jsonrpc", json.string("2.0")),
+    #("id", json.int(2)),
+    #("method", json.string("tools/call")),
+    #(
+      "params",
+      json.object([
+        #("name", json.string(name)),
+        #("arguments", codec_value.to_json(jsonrpc.VObject(arguments))),
+      ]),
+    ),
+  ])
+  |> json.to_string
+}
+
+/// A notebook as `list_notebooks` lists it.
+type ListedNotebook {
+  ListedNotebook(
+    id: String,
+    name: String,
+    page_count: Int,
+    private: Bool,
+    /// All its keys, sorted.
+    keys: List(String),
+  )
+}
+
+/// A page as `list_pages` lists it.
+type ListedPage {
+  ListedPage(page: Int, transcribed: Bool, keys: List(String))
+}
+
+/// What `list_pages` returned.
+type PageList {
+  PageList(
+    notebook_id: String,
+    notebook_name: String,
+    private: Bool,
+    /// All the notebook object's keys, sorted.
+    notebook_keys: List(String),
+    pages: List(ListedPage),
+    next_cursor: Option(String),
+  )
+}
+
+/// An object's keys, sorted.
+fn sorted_keys() -> decode.Decoder(List(String)) {
+  decode.dict(decode.string, decode.dynamic)
+  |> decode.map(fn(all) { dict.keys(all) |> list.sort(string.compare) })
+}
+
+fn decode_structured(structured: Option(Value), decoder: decode.Decoder(a)) -> a {
+  let assert Some(value) = structured
+  let assert Ok(decoded) =
+    json.parse(codec_value.to_json(value) |> json.to_string, decoder)
+  decoded
+}
+
+/// The notebooks `list_notebooks` returned, and its `next_cursor`.
+fn listed_notebooks(
+  structured: Option(Value),
+) -> #(List(ListedNotebook), Option(String)) {
+  decode_structured(structured, {
+    use notebooks <- decode.field(
+      "notebooks",
+      decode.list({
+        use id <- decode.field("id", decode.string)
+        use name <- decode.field("name", decode.string)
+        use page_count <- decode.field("page_count", decode.int)
+        use private <- decode.field("private", decode.bool)
+        use keys <- decode.then(sorted_keys())
+        decode.success(ListedNotebook(id:, name:, page_count:, private:, keys:))
+      }),
+    )
+    // Null, never absent: absence fails this decoder.
+    use next_cursor <- decode.field("next_cursor", decode.optional(decode.string))
+    decode.success(#(notebooks, next_cursor))
+  })
+}
+
+fn notebook_ids(notebooks: List(ListedNotebook)) -> List(String) {
+  list.map(notebooks, fn(notebook) { notebook.id })
+}
+
+fn listed_pages(structured: Option(Value)) -> PageList {
+  decode_structured(structured, {
+    use notebook_id <- decode.subfield(["notebook", "id"], decode.string)
+    use notebook_name <- decode.subfield(["notebook", "name"], decode.string)
+    use private <- decode.subfield(["notebook", "private"], decode.bool)
+    use notebook_keys <- decode.field("notebook", sorted_keys())
+    use pages <- decode.field(
+      "pages",
+      decode.list({
+        use page <- decode.field("page", decode.int)
+        use transcribed <- decode.field("transcribed", decode.bool)
+        use keys <- decode.then(sorted_keys())
+        decode.success(ListedPage(page:, transcribed:, keys:))
+      }),
+    )
+    use next_cursor <- decode.field("next_cursor", decode.optional(decode.string))
+    decode.success(PageList(
+      notebook_id:,
+      notebook_name:,
+      private:,
+      notebook_keys:,
+      pages:,
+      next_cursor:,
+    ))
+  })
+}
+
+/// The notebook ID, page number and text a page read returned, and its
+/// keys, sorted.
+fn page_read(structured: Option(Value)) -> #(String, Int, String, List(String)) {
+  decode_structured(structured, {
+    use notebook_id <- decode.subfield(["notebook", "id"], decode.string)
+    use page <- decode.field("page", decode.int)
+    use text <- decode.field("text", decode.string)
+    use keys <- decode.then(sorted_keys())
+    decode.success(#(notebook_id, page, text, keys))
+  })
+}
+
+fn trash_page(app: router.App, token: String, page_id: String) -> Nil {
+  let assert 202 =
+    support.call(app, http.Delete, "/v1/pages/" <> page_id, token, None, []).status
+  Nil
+}
+
+/// Move a page under a new number, in one PATCH. Only so can it move into a
+/// notebook that holds its number: `pages.update` refuses a held number with
+/// 409 `page_number_conflict`.
+fn move_page_as(
+  app: router.App,
+  token: String,
+  page_id: String,
+  notebook_id: String,
+  number: Int,
+) -> Nil {
+  let detail = support.call(app, http.Get, "/v1/pages/" <> page_id, token, None, [])
+  let version = support.get(detail, ["page", "version"], decode.int)
+  let assert 200 =
+    support.call(
+      app,
+      http.Patch,
+      "/v1/pages/" <> page_id,
+      token,
+      Some(json.object([
+        #("notebook_id", json.string(notebook_id)),
+        #("page_number", json.int(number)),
+      ])),
+      [#("if-match", "\"v" <> int.to_string(version) <> "\"")],
+    ).status
+  Nil
+}
+
+pub fn an_agent_browses_notebooks_and_pages_test() {
+  let app = support.app()
+  let url = serve(app, oauth_config(app))
+  // Another account's notebook, made first, so its ID sorts before Ada's.
+  let bea = person_with_notes(app)
+  let beas = notebook_named(app, bea, "Field Notes")
+  let ada = person_with_notes(app)
+  let field_notes = notebook_named(app, ada, "Field Notes")
+  support.raise_limits(app, ada.token)
+  let journal_text = fn(number) { "Journal page " <> int.to_string(number) }
+  // Journal holds pages 1, 2, 4, 5 and 6, and page 5 goes to the trash.
+  // Page 3 is never used, and Field Notes has a page 3 of its own.
+  let journal = support.notebook(app, ada.token, "Journal")
+  let uploaded =
+    list.map([1, 2, 4, 5, 6], fn(number) {
+      let #(_, page_id) =
+        support.upload_page(app, ada.token, journal, number, Some(journal_text(number)), "immediate")
+      #(number, page_id)
+    })
+  let #(_, _) =
+    support.upload_page(app, ada.token, field_notes, 3, Some("Field Notes page 3"), "immediate")
+  // Page 7 waits for deferred processing, so no drain transcribes it.
+  let #(_, _) =
+    support.upload_page(app, ada.token, journal, 7, Some(journal_text(7)), "deferred")
+  // Page 8 is an upload that never completes: a placeholder that holds its
+  // number but isn't a page yet.
+  let assert 201 =
+    support.create_upload(
+      app,
+      ada.token,
+      support.uuid(),
+      [#("notebook_id", json.string(journal)), #("page_number", json.int(8))],
+      support.png(Some(journal_text(8))),
+      "immediate",
+      [],
+    ).status
+  support.drain(app)
+  let assert Ok(page_5) = list.key_find(uploaded, 5)
+  trash_page(app, ada.token, page_5)
+  let old = support.notebook(app, ada.token, "Old")
+  let assert 202 =
+    support.call(app, http.Delete, "/v1/notebooks/" <> old, ada.token, None, []).status
+  // Browsing changes nothing: neither notebook's row, nor any of their pages,
+  // the trashed, deferred and placeholder ones included. `rfc3339` keeps
+  // microseconds, so a write in the same second still shows.
+  let snapshot = fn() {
+    #(
+      support.sql_str(
+        app,
+        "select string_agg(id::text || ' ' || version || ' ' || rfc3339(updated_at), ',' order by id)
+         from notebooks where id in ($1::uuid, $2::uuid)",
+        [journal, field_notes],
+      ),
+      support.sql_str(
+        app,
+        "select string_agg(id::text || ' ' || version || ' ' || content_version
+           || ' ' || rfc3339(updated_at), ',' order by id)
+         from pages where notebook_id in ($1::uuid, $2::uuid)",
+        [journal, field_notes],
+      ),
+    )
+  }
+  let before = snapshot()
+  let c = connect(url, ada.key, None)
+  let list_notebooks = fn(arguments) {
+    let assert #(_, structured, False) = call_full(c, "list_notebooks", arguments)
+    listed_notebooks(structured)
+  }
+
+  // Every notebook outside the trash, in the order of GET /v1/notebooks,
+  // with its ID, name, page count and privacy only. Journal's count leaves
+  // out the trashed page 5 and the placeholder page 8.
+  let v1_ids =
+    support.call(app, http.Get, "/v1/notebooks", ada.token, None, [])
+    |> support.get(["notebooks"], decode.list(decode.at(["id"], decode.string)))
+  let assert True = v1_ids == [field_notes, journal]
+  let assert #(listed, None) = list_notebooks([])
+  let assert True = notebook_ids(listed) == v1_ids
+  let assert [
+    ListedNotebook(name: "Field Notes", page_count: 2, private: False, ..),
+    ListedNotebook(name: "Journal", page_count: 5, private: False, ..),
+  ] = listed
+  let assert True =
+    list.all(listed, fn(notebook) {
+      notebook.keys == ["id", "name", "page_count", "private"]
+    })
+
+  // Journal's pages outside the trash, by name or ID, in number order. The
+  // deferred page 7 isn't transcribed, and the placeholder page 8 isn't
+  // there.
+  list.each([VString("Journal"), VString(journal)], fn(notebook) {
+    let assert #(_, structured, False) =
+      call_full(c, "list_pages", [#("notebook", notebook)])
+    let listed = listed_pages(structured)
+    let assert True = listed.notebook_id == journal
+    let assert PageList(
+      notebook_name: "Journal",
+      private: False,
+      notebook_keys: ["id", "name", "private"],
+      next_cursor: None,
+      ..,
+    ) = listed
+    let assert [1, 2, 4, 6, 7] = list.map(listed.pages, fn(page) { page.page })
+    let assert [True, True, True, True, False] =
+      list.map(listed.pages, fn(page) { page.transcribed })
+    let assert True =
+      list.all(listed.pages, fn(page) { page.keys == ["page", "transcribed"] })
+  })
+
+  // One notebook at a time: each cursor is the last ID, and an empty call
+  // ends the list.
+  let one = #("limit", VInt(1))
+  let assert #([first], Some(cursor)) = list_notebooks([one])
+  let assert True = first.id == field_notes && cursor == field_notes
+  let assert #([second], Some(cursor)) =
+    list_notebooks([one, #("cursor", VString(cursor))])
+  let assert True = second.id == journal && cursor == journal
+  let assert #([], None) = list_notebooks([one, #("cursor", VString(cursor))])
+  // Pages a few at a time, after a number that needn't belong to a page. The
+  // placeholder page 8 would make the last call [7, 8].
+  let page_list = fn(arguments) {
+    let assert #(_, structured, False) =
+      call_full(c, "list_pages", [#("notebook", VString("Journal")), ..arguments])
+    let listed = listed_pages(structured)
+    #(list.map(listed.pages, fn(page) { page.page }), listed.next_cursor)
+  }
+  let two = #("limit", VInt(2))
+  let assert #([1, 2], Some("2")) = page_list([two])
+  let assert #([4, 6], Some("6")) = page_list([two, #("cursor", VString("2"))])
+  let assert #([7], None) = page_list([two, #("cursor", VString("6"))])
+  let assert #([4, 6, 7], None) = page_list([#("cursor", VString("3"))])
+  let assert #([1, 2, 4, 6, 7], None) = page_list([#("cursor", VString("0"))])
+  let assert #([], None) = page_list([#("cursor", VString("2147483647"))])
+  let assert #([1], Some("1")) = page_list([one])
+  let assert #([1, 2, 4, 6, 7], None) = page_list([#("limit", VInt(100))])
+  // Like `page`, `limit` and the page cursor take a number in any form.
+  let assert #([1, 2], Some("2")) = page_list([#("limit", VString("2"))])
+  let assert #([1, 2], Some("2")) = page_list([#("limit", jsonrpc.VFloat(2.0))])
+  let assert #([4, 6], Some("6")) = page_list([two, #("cursor", VInt(2))])
+  list.each([VInt(0), VInt(101), VString("many")], fn(limit) {
+    let assert #(text, True) = call(c, "list_notebooks", [#("limit", limit)])
+    let assert "`limit` must be a whole number from 1 to 100." = text
+    let assert #(text, True) =
+      call(c, "list_pages", [#("notebook", VString("Journal")), #("limit", limit)])
+    let assert "`limit` must be a whole number from 1 to 100." = text
+  })
+
+  // The page before or after a number skips gaps, the trash and other
+  // notebooks' pages, and the number needn't belong to a page.
+  let adjacent = fn(notebook, number, direction) {
+    call_full(c, "get_adjacent_page", [
+      #("notebook", notebook),
+      #("page", VInt(number)),
+      #("direction", VString(direction)),
+    ])
+  }
+  list.each([VString("Journal"), VString(journal)], fn(notebook) {
+    let lands_on = fn(number, direction) {
+      let assert #(text, structured, False) = adjacent(notebook, number, direction)
+      let #(id, landed, page_text, keys) = page_read(structured)
+      let assert True = id == journal
+      let assert True = page_text == journal_text(landed)
+      let assert ["notebook", "page", "text"] = keys
+      // The text block is the structured content, so it says which page
+      // this is.
+      let assert True = string.contains(text, "\"page\":" <> int.to_string(landed))
+      let assert True = string.contains(text, "\"text\":\"" <> page_text <> "\"")
+      landed
+    }
+    let assert 2 = lands_on(1, "next")
+    let assert 2 = lands_on(1, " Next ")
+    let assert 4 = lands_on(2, "next")
+    let assert 4 = lands_on(3, "next")
+    let assert 6 = lands_on(4, "next")
+    let assert 4 = lands_on(5, "previous")
+    let assert 4 = lands_on(6, "previous")
+  })
+  // Page 7 isn't transcribed: the error names it, word for word as
+  // `get_text`'s does, so the agent can step past it. The placeholder page 8
+  // is skipped, and the largest page number is accepted.
+  let not_yet = "Page 7 of \"Journal\" hasn't been transcribed yet. Try again later."
+  let assert #(text, _, True) = adjacent(VString("Journal"), 6, "next")
+  let assert True = text == not_yet
+  let assert #(text, _, True) = adjacent(VString("Journal"), 2_147_483_647, "previous")
+  let assert True = text == not_yet
+  let assert #(text, True) =
+    call(c, "get_text", [#("notebook", VString("Journal")), #("page", VInt(7))])
+  let assert True = text == not_yet
+  // Nothing before the first page or after the last.
+  let assert #("\"Journal\" has no page before page 1.", _, True) =
+    adjacent(VString("Journal"), 1, "previous")
+  let assert #("\"Journal\" has no page after page 7.", _, True) =
+    adjacent(VString("Journal"), 7, "next")
+  let assert #("\"Journal\" has no page after page 100.", _, True) =
+    adjacent(VString("Journal"), 100, "next")
+
+  // Bad arguments and unknown names get `get_text`'s errors. The trashed
+  // notebook isn't listed.
+  let page_error = "`page` is required and must be a page number (1 or more)."
+  let next = #("direction", VString("next"))
+  let assert #("`notebook` is required.", True) =
+    call(c, "get_adjacent_page", [#("page", VInt(1)), next])
+  let assert #("`notebook` is required.", True) = call(c, "list_pages", [])
+  list.each(
+    [
+      [],
+      [#("page", VInt(0))],
+      [#("page", VInt(2_147_483_648))],
+      [#("page", VInt(4_294_967_297))],
+    ],
+    fn(page) {
+      let assert #(text, True) =
+        call(c, "get_adjacent_page", [#("notebook", VString("Journal")), next, ..page])
+      let assert True = text == page_error
+    },
+  )
+  let assert #(text, True) =
+    call(c, "get_adjacent_page", [#("notebook", VString("Diary")), #("page", VInt(1)), next])
+  let assert ["Field Notes", "Journal"] = listed_names(text)
+  let assert #(text, True) = call(c, "list_pages", [#("notebook", VString("Diary"))])
+  let assert ["Field Notes", "Journal"] = listed_names(text)
+  // `get_text` still takes a page number in any form.
+  list.each([VString("1"), jsonrpc.VFloat(1.0)], fn(page) {
+    let assert #("Journal page 1", False) =
+      call(c, "get_text", [#("notebook", VString("Journal")), #("page", page)])
+  })
+  // The new arguments have errors of their own. A notebook cursor that
+  // Postgres's `uuid` cast would refuse never reaches the query.
+  list.each([[], [#("direction", VString("up"))], [#("direction", VInt(1))]], fn(direction) {
+    let assert #(text, True) =
+      call(c, "get_adjacent_page", [#("notebook", VString("Journal")), #("page", VInt(1)), ..direction])
+    let assert "`direction` must be \"previous\" or \"next\"." = text
+  })
+  let cursor_error =
+    "`cursor` must be the `next_cursor` of an earlier call. Leave it out to start from the beginning."
+  list.each([VString("not-a-uuid"), VString("urn:uuid:" <> journal), VInt(1)], fn(cursor) {
+    let assert #(text, True) = call(c, "list_notebooks", [#("cursor", cursor)])
+    let assert True = text == cursor_error
+  })
+  list.each(
+    [
+      VString("x"),
+      VString("-1"),
+      VString("2147483648"),
+      VString("4294967296"),
+      jsonrpc.VFloat(2.5),
+    ],
+    fn(cursor) {
+      let assert #(text, True) =
+        call(c, "list_pages", [#("notebook", VString("Journal")), #("cursor", cursor)])
+      let assert True = text == cursor_error
+    },
+  )
+
+  // A second "journal", empty, makes the name ambiguous.
+  let journal_2 = support.notebook(app, ada.token, "journal")
+  let journals = list.sort([journal, journal_2], string.compare)
+  let assert #(text, True) = call(c, "list_pages", [#("notebook", VString("Journal"))])
+  let assert True = listed_ids(text) == journals
+  let assert #(text, _, True) = adjacent(VString("Journal"), 1, "next")
+  let assert True = listed_ids(text) == journals
+  // An empty notebook has no pages, and none before or after any number.
+  let assert #(_, structured, False) =
+    call_full(c, "list_pages", [#("notebook", VString(journal_2))])
+  let assert PageList(pages: [], next_cursor: None, ..) = listed_pages(structured)
+  let assert #("\"journal\" has no page after page 1.", _, True) =
+    adjacent(VString(journal_2), 1, "next")
+  let assert #("\"journal\" has no page before page 1.", _, True) =
+    adjacent(VString(journal_2), 1, "previous")
+  // A notebook in the trash doesn't exist here.
+  let assert #(text, True) = call(c, "list_pages", [#("notebook", VString(old))])
+  let assert ["Field Notes", "Journal", "journal"] = listed_names(text)
+  // A cursor only bounds the list: one naming a notebook in the trash, or
+  // another account's, hides none of Ada's and shows nothing else.
+  let assert #([after_old], None) = list_notebooks([#("cursor", VString(old))])
+  let assert True = after_old.id == journal_2
+  let assert #(all, None) = list_notebooks([])
+  let assert True = notebook_ids(all) == [field_notes, journal, journal_2]
+  let assert #(after_beas, None) = list_notebooks([#("cursor", VString(beas))])
+  let assert True = notebook_ids(after_beas) == notebook_ids(all)
+
+  let assert True = snapshot() == before
+}
+
+pub fn browsing_private_notebooks_shows_no_text_test() {
+  let app = support.app()
+  let url = serve(app, oauth_config(app))
+  let ada = person_with_notes(app)
+  let db = app.ctx.db
+  let account = support.account_id(app, ada.token)
+  let field_notes = notebook_named(app, ada, "Field Notes")
+  support.raise_limits(app, ada.token)
+  // Its pages' text and its description are the owner's own.
+  let journal =
+    support.call(
+      app,
+      http.Post,
+      "/v1/notebooks",
+      ada.token,
+      Some(json.object([
+        #("name", json.string("Journal")),
+        #("description", json.string("quince harvest")),
+      ])),
+      [],
+    )
+    |> support.str(["id"])
+  list.each([1, 2], fn(number) {
+    support.upload_page(app, ada.token, journal, number, Some("quince jam, batch " <> int.to_string(number)), "immediate")
+  })
+  support.drain(app)
+  support.set_private(app, ada.token, journal, True)
+  let #(c, info) = connect_with_info(url, ada.key, None)
+  // No note content: no text, description or page image.
+  let shows_no_content = fn(text) {
+    list.each(["quince", "/img/", "thumbnail", "preview"], fn(content) {
+      let assert False = string.contains(text, content)
+    })
+  }
+  let notebooks_listed = fn() {
+    let assert #(text, structured, False) = call_full(c, "list_notebooks", [])
+    shows_no_content(text)
+    listed_notebooks(structured).0
+  }
+  let pages_listed = fn(notebook) {
+    let assert #(text, structured, False) =
+      call_full(c, "list_pages", [#("notebook", notebook)])
+    shows_no_content(text)
+    listed_pages(structured)
+  }
+
+  // Listed and marked private, with its page count and page numbers.
+  let assert [
+    ListedNotebook(name: "Field Notes", private: False, ..),
+    ListedNotebook(
+      name: "Journal",
+      page_count: 2,
+      private: True,
+      keys: ["id", "name", "page_count", "private"],
+      ..,
+    ),
+  ] = notebooks_listed()
+  list.each([VString("Journal"), VString(journal)], fn(notebook) {
+    let assert PageList(
+      private: True,
+      pages: [ListedPage(1, True, _), ListedPage(2, True, _)],
+      ..,
+    ) = pages_listed(notebook)
+  })
+  let assert PageList(private: False, ..) = pages_listed(VString("Field Notes"))
+
+  // Refused before any page lookup: `get_text`'s refusal, word for word,
+  // whether or not a neighboring page exists.
+  let assert #(refusal, True) =
+    call(c, "get_text", [#("notebook", VString("Journal")), #("page", VInt(1))])
+  let assert True = string.contains(refusal, "is a private notebook")
+  shows_no_content(refusal)
+  list.each([VString("Journal"), VString(journal)], fn(notebook) {
+    list.each([#(1, "next"), #(2, "next"), #(1, "previous"), #(9, "previous")], fn(asked) {
+      let assert #(text, True) =
+        call(c, "get_adjacent_page", [
+          #("notebook", notebook),
+          #("page", VInt(asked.0)),
+          #("direction", VString(asked.1)),
+        ])
+      let assert True = text == refusal
+    })
+  })
+  // Made public, it's listed so and its pages are read. Made private again,
+  // they're refused.
+  let next_after_1 = [
+    #("notebook", VString("Journal")),
+    #("page", VInt(1)),
+    #("direction", VString("next")),
+  ]
+  support.set_private(app, ada.token, journal, False)
+  let assert [_, ListedNotebook(private: False, ..)] = notebooks_listed()
+  let assert PageList(private: False, ..) = pages_listed(VString("Journal"))
+  let assert #(_, structured, False) = call_full(c, "get_adjacent_page", next_after_1)
+  let assert #(_, 2, "quince jam, batch 2", _) = page_read(structured)
+  support.set_private(app, ada.token, journal, True)
+  let assert [_, ListedNotebook(private: True, ..)] = notebooks_listed()
+  let assert PageList(private: True, ..) = pages_listed(VString("Journal"))
+  let assert #(text, True) = call(c, "get_adjacent_page", next_after_1)
+  let assert True = text == refusal
+
+  // The text read checks the flag again: a page found while Journal was
+  // public, and read once it's private.
+  support.set_private(app, ada.token, journal, False)
+  let assert Ok(Some(page)) =
+    pages.adjacent(db, account, journal, 0, pages.Next, within: api_keys.AllNotebooks)
+  let assert True = page.notebook_id == journal && page.page_number == 1
+  support.set_private(app, ada.token, journal, True)
+  let assert Ok(pages.InPrivateNotebook("Journal")) =
+    pages.transcript_text(db, account, page, within: api_keys.AllNotebooks)
+
+  // The tools and the server instructions tell agents.
+  let #(_, listed) = client.list_tools(c, None)
+  let assert Ok(tools) = listed
+  list.each(["list_notebooks", "list_pages", "get_adjacent_page"], fn(name) {
+    let assert Ok(tool) = list.find(tools.tools, fn(t) { t.name == name })
+    let assert Some(description) = tool.description
+    let assert True = string.contains(description, "private notebooks")
+  })
+  list.each(
+    ["`list_notebooks`", "`list_pages`", "`get_adjacent_page`", "private notebooks"],
+    fn(phrase) {
+      let assert True = string.contains(instructions(info), phrase)
+    },
+  )
+
+  // A page found in Field Notes, then moved into Journal: as page 3, because
+  // Journal holds pages 1 and 2.
+  let assert Ok(Some(page)) =
+    pages.adjacent(db, account, field_notes, 0, pages.Next, within: api_keys.AllNotebooks)
+  let assert True = page.id == ada.page_id
+  move_page_as(app, ada.token, ada.page_id, journal, 3)
+  let assert Ok(pages.InPrivateNotebook("Journal")) =
+    pages.transcript_text(db, account, page, within: api_keys.AllNotebooks)
+}
+
+/// The setup of `a_limited_key_sees_only_its_notebooks_test`, with Journal
+/// private too.
+pub fn a_limited_key_browses_only_its_notebooks_test() {
+  let app = support.app()
+  let url = serve(app, oauth_config(app))
+  let ada = person_with_notes(app)
+  let db = app.ctx.db
+  let account = support.account_id(app, ada.token)
+  let fn1 = notebook_named(app, ada, "Field Notes")
+  support.raise_limits(app, ada.token)
+  let diary = notebook_with_page(app, ada.token, "Diary", "Grace Hopper birthday surprise")
+  support.set_private(app, ada.token, diary, True)
+  let journal = notebook_with_page(app, ada.token, "Journal", "Grace Hopper in the journal")
+  support.set_private(app, ada.token, journal, True)
+  let fn2 = notebook_with_page(app, ada.token, "Field Notes", "Grace Hopper second field notes")
+  support.drain(app)
+  let within = api_keys.OnlyNotebooks([fn1, diary])
+  let #(_, k) = create_key(app, ada.user_id, "K", api_keys.Never, within)
+  let #(_, k2) =
+    create_key(app, ada.user_id, "K2", api_keys.Never, api_keys.OnlyNotebooks([fn1, fn2]))
+  let #(_, ka) = create_key(app, ada.user_id, "KA", api_keys.Never, api_keys.AllNotebooks)
+  // Created after the keys: five notebooks, the raised limit.
+  let fn3 = notebook_with_page(app, ada.token, "Field Notes", "Grace Hopper third field notes")
+  support.drain(app)
+  let kc = connect(url, k, None)
+  let k2c = connect(url, k2, None)
+  let kac = connect(url, ka, None)
+  let list_notebooks = fn(c, arguments) {
+    let assert #(_, structured, False) = call_full(c, "list_notebooks", arguments)
+    let #(notebooks, next_cursor) = listed_notebooks(structured)
+    #(notebook_ids(notebooks), next_cursor)
+  }
+
+  // Only its notebooks, in ID order, with Diary marked private. Never the
+  // private Journal outside them.
+  let assert #(_, structured, False) = call_full(kc, "list_notebooks", [])
+  let assert #(
+    [ListedNotebook(private: False, ..), ListedNotebook(private: True, ..)] as listed,
+    None,
+  ) = listed_notebooks(structured)
+  let assert True = notebook_ids(listed) == [fn1, diary]
+  // One at a time, and never another ID.
+  let one = #("limit", VInt(1))
+  let assert #([first], Some(cursor)) = list_notebooks(kc, [one])
+  let assert True = first == fn1
+  let assert #([second], Some(cursor)) =
+    list_notebooks(kc, [one, #("cursor", VString(cursor))])
+  let assert True = second == diary
+  let assert #([], None) = list_notebooks(kc, [one, #("cursor", VString(cursor))])
+  // A cursor outside the limit is only a bound. After Journal or FN3, none of
+  // K's notebooks is left, where a list without the limit would give FN2 and
+  // FN3. The first and last of all UUIDs hide none of them, or all; a random
+  // v4 cursor could sort on either side of today's v7 IDs.
+  let assert #([], None) = list_notebooks(kc, [#("cursor", VString(journal))])
+  let assert #([], None) = list_notebooks(kc, [#("cursor", VString(fn3))])
+  let assert #(all, None) =
+    list_notebooks(kc, [#("cursor", VString("00000000-0000-4000-8000-000000000000"))])
+  let assert True = all == [fn1, diary]
+  let assert #([], None) =
+    list_notebooks(kc, [#("cursor", VString("ffffffff-ffff-4fff-bfff-ffffffffffff"))])
+  // In a 2025-11-25 session too.
+  let assert #(all, None) =
+    list_notebooks(connect(url, k, Some(jsonrpc.legacy_protocol_version)), [])
+  let assert True = all == [fn1, diary]
+
+  // Every other notebook seems not to exist, by name or ID, and the errors
+  // list only K's notebooks. Resolution comes before the private guard, so
+  // none of them says "private".
+  list.each([VString("Journal"), VString(journal), VString(fn3)], fn(notebook) {
+    let assert #(text, True) = call(kc, "list_pages", [#("notebook", notebook)])
+    let assert ["Diary", "Field Notes"] = listed_names(text)
+    let assert False = string.contains(text, "private")
+    let assert #(text, True) =
+      call(kc, "get_adjacent_page", [
+        #("notebook", notebook),
+        #("page", VInt(1)),
+        #("direction", VString("previous")),
+      ])
+    let assert ["Diary", "Field Notes"] = listed_names(text)
+    let assert False = string.contains(text, "private")
+  })
+  let assert #(text, True) = call(kc, "list_pages", [#("notebook", VString(journal))])
+  let assert False = string.contains(text, "Journal")
+  // Its "Field Notes" is FN1, not ambiguous: the others aren't there.
+  let assert #(_, structured, False) =
+    call_full(kc, "list_pages", [#("notebook", VString("Field Notes"))])
+  let assert True = listed_pages(structured).notebook_id == fn1
+  let assert #(_, structured, False) =
+    call_full(kc, "get_adjacent_page", adjacent_to_page_2())
+  let assert #(id, 1, "Met Grace Hopper about the compiler budget", _) =
+    page_read(structured)
+  let assert True = id == fn1
+  // Two of K2's notebooks share the name; FN3, outside its limit, doesn't
+  // count.
+  let assert #(text, True) =
+    call(k2c, "list_pages", [#("notebook", VString("Field Notes"))])
+  let assert True = listed_ids(text) == list.sort([fn1, fn2], string.compare)
+  // A notebook created later is outside a limit, not outside All notebooks.
+  let assert #(all, None) = list_notebooks(kac, [])
+  let assert True = all == [fn1, diary, journal, fn2, fn3]
+
+  // Each read binds the limit itself, so a caller that skips resolution can't
+  // widen it, and an empty limit reaches nothing.
+  let assert Ok([]) =
+    notebooks.list_within(db, account, within: api_keys.OnlyNotebooks([]), after: None, limit: 100)
+  let only_fn1 = api_keys.OnlyNotebooks([fn1])
+  let assert Ok([]) =
+    pages.list_entries(db, account, journal, within: only_fn1, after: 0, limit: 100)
+  let assert Ok(None) =
+    pages.adjacent(db, account, journal, 0, pages.Next, within: only_fn1)
+  let assert Ok([pages.PageEntry(1, True)]) =
+    pages.list_entries(db, account, journal, within: api_keys.AllNotebooks, after: 0, limit: 100)
+  let assert Ok(Some(pages.Page(page_number: 1, ..))) =
+    pages.adjacent(db, account, journal, 0, pages.Next, within: api_keys.AllNotebooks)
+
+  // A page found, then moved out of the limit before its text is read: into
+  // the private Journal, as page 2, because Journal holds page 1. It's
+  // answered like a missing page, which names neither Journal nor privacy.
+  let assert Ok(Some(page)) =
+    pages.adjacent(db, account, fn1, 2, pages.Previous, within: within)
+  let assert True = page.id == ada.page_id
+  move_page_as(app, ada.token, ada.page_id, journal, 2)
+  let assert Ok(pages.OutsideLimit) =
+    pages.transcript_text(db, account, page, within: within)
+  let assert #("\"Field Notes\" has no page before page 2.", True) =
+    call(kc, "get_adjacent_page", adjacent_to_page_2())
 }
 
 fn web_get(app: router.App, path: String, session: String) {

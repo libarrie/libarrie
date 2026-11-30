@@ -435,6 +435,91 @@ pub fn list_for_notebook(
   Ok(rows)
 }
 
+/// A page as a list for agents shows it: its number, and whether it has a
+/// selected transcript yet. It carries no image or object IDs, so no list
+/// built from it can carry a thumbnail or image URL (ADR 0017).
+pub type PageEntry {
+  PageEntry(page_number: Int, transcribed: Bool)
+}
+
+/// A notebook's active pages after `after_number`, in page-number order,
+/// while the notebook is active and `within` reaches it (ADR 0018).
+pub fn list_entries(
+  conn: Connection,
+  account_id: String,
+  notebook_id: String,
+  within within: api_keys.Notebooks,
+  after after_number: Int,
+  limit limit: Int,
+) -> Result(List(PageEntry), AppError) {
+  use rows <- db(database.query(
+    conn,
+    "select p.page_number, r.selected_transcript_revision_id is not null
+     from pages p
+     join notebooks n on n.id = p.notebook_id
+     left join page_revisions r on r.id = p.active_revision_id
+     where p.account_id = $1::uuid and p.notebook_id = $2::uuid
+       and p.visibility = 'active' and n.deleted_at is null
+       and ($3::uuid[] is null or p.notebook_id = any($3::uuid[]))
+       and p.page_number > $4
+     order by p.page_number limit $5",
+    [
+      database.text(account_id),
+      database.text(notebook_id),
+      api_keys.notebooks_parameter(within),
+      database.int(after_number),
+      database.int(limit),
+    ],
+    {
+      use page_number <- decode.field(0, decode.int)
+      use transcribed <- decode.field(1, decode.bool)
+      decode.success(PageEntry(page_number:, transcribed:))
+    },
+  ))
+  Ok(rows)
+}
+
+/// Which way `adjacent` looks from a page number.
+pub type Direction {
+  Previous
+  Next
+}
+
+/// The nearest active page before or after `page_number` in an active
+/// notebook that `within` reaches. Numbers can have gaps (trashed or
+/// never-used numbers), which this skips, and `page_number` needn't belong
+/// to a page. `None` when there's no such page.
+pub fn adjacent(
+  conn: Connection,
+  account_id: String,
+  notebook_id: String,
+  page_number: Int,
+  direction: Direction,
+  within within: api_keys.Notebooks,
+) -> Result(Option(Page), AppError) {
+  // Constant SQL for each direction, served by pages_notebook_order.
+  let nearest = case direction {
+    Previous -> " and p.page_number < $3 order by p.page_number desc limit 1"
+    Next -> " and p.page_number > $3 order by p.page_number limit 1"
+  }
+  use page <- db(database.query_one(
+    conn,
+    select_page
+      <> " where p.account_id = $1::uuid and p.notebook_id = $2::uuid
+           and p.visibility = 'active' and n.deleted_at is null
+           and ($4::uuid[] is null or p.notebook_id = any($4::uuid[]))"
+      <> nearest,
+    [
+      database.text(account_id),
+      database.text(notebook_id),
+      database.int(page_number),
+      api_keys.notebooks_parameter(within),
+    ],
+    page_decoder(),
+  ))
+  Ok(page)
+}
+
 /// Trashed pages (and notebooks) for the trash listing.
 pub fn list_trashed(
   conn: Connection,
