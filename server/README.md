@@ -119,11 +119,15 @@ keyword `libarrie:text`, or a JPEG COM segment. Markers such as `[[blank]]`,
 ## MCP server
 
 The API serves an MCP server at `/mcp` (Streamable HTTP; ADR 0012) so
-agents can search a person's notes and read page text. Its tools are
-`get_me`, `search` (`query`, optional `notebook`) and `get_text`
-(`notebook`, `page`). A notebook is named by its name or ID. Search results
-from private notebooks have no snippet, and `get_text` refuses their pages
-(ADR 0017).
+agents can browse a person's notebooks, search their notes and read page
+text. Its tools are `get_me`, `search` (`query`, optional `notebook`),
+`get_text` (`notebook`, `page`), `list_notebooks` (optional `cursor`,
+`limit`), `list_pages` (`notebook`, optional `cursor`, `limit`) and
+`get_adjacent_page` (`notebook`, `page`, `direction`). A notebook is named
+by its name or ID. Search results from private notebooks have no snippet,
+and `get_text` and `get_adjacent_page` refuse their pages. The lists show
+private notebooks, with their names and page numbers but no text (ADR
+0017).
 
 Authenticate with an API key, created under Settings → API keys, sent as
 `Authorization: Bearer lbk_…`. A key expires after the period chosen when

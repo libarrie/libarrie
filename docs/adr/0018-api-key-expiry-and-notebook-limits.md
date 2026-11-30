@@ -123,6 +123,15 @@ The tools apply the limit where they already apply privacy, so ADR 0017's
      the text, before the private flag. A page that moved out of the limit
      is answered like a missing page, which never names the notebook it
      moved to, even a private one.
+   - The browse tools (libarrie#7) bind the limit in each read's own
+     statement. `list_notebooks` lists through `notebooks.list_within`,
+     which also lists the notebooks an unknown-notebook error names, and
+     `list_pages` through `pages.list_entries`. So a list never shows a
+     notebook or page outside the limit. `get_adjacent_page` binds it in
+     `pages.adjacent`'s lookup, then reads the text through
+     `pages.transcript_text`. Resolution has already applied the limit
+     before that lookup, so its binding there is defense in depth. Keep
+     it: it keeps the lookup safe for a caller that skips resolution.
 
 The limit itself is read before the candidate queries. That's safe: it can
 only lose notebooks, through a purge, and a purged notebook has no pages
@@ -172,8 +181,9 @@ every notebook.
   wherever it resolves, searches, lists or reads a notebook or page.
 - Each new tool needs a test with a limited key, next to its privacy test
   (ADR 0017).
-- Whichever of #6 and #7 lands second makes #7's tools, which list
-  notebooks and pages, honor the limit.
+- The browse tools of #7, `list_notebooks`, `list_pages` and
+  `get_adjacent_page`, resolve, list and read only within
+  `caller.notebooks`.
 
 Comments where `mcp.gleam` registers its tools, and at the pinned tool
 list in `mcp_test.gleam`, point here.

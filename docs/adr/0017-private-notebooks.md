@@ -40,14 +40,20 @@ flag can be set from the API, the web UI and both native apps.
 | iOS and Android search | The same, from `/v1/search` |
 | MCP `search` | Has no `snippet`, in the structured content and in the text block |
 | MCP `get_text` | A tool error (`isError: true`) that says the notebook is private, whether or not the page exists |
+| MCP `list_notebooks` and `list_pages` | Listed with ID, name, page count, page numbers and each page's `transcribed`, marked `private`; no text, description or images |
+| MCP `get_adjacent_page` | A tool error that says the notebook is private, whether or not a neighboring page exists |
 
 - **Visible:** the notebook's ID and name, and the page number. On
   `/v1/search`, also the page, revision, transcript-revision and
-  index-generation IDs, `indexing_pending` and `match_kind`. None of these
-  carries note text, and the owner asked for the name and IDs to stay.
+  index-generation IDs, `indexing_pending` and `match_kind`. MCP's
+  `list_notebooks` and `list_pages` also show its page count, every page
+  number, `private` and whether each page is `transcribed` (libarrie#7).
+  None of these carries note text, and the owner asked for the name and IDs
+  to stay.
 - **Other notebooks' results are unchanged,** even in a response that
-  mixes both. No result is marked private: the documented absence of
-  `snippet` says it.
+  mixes both. No search result is marked private: the documented absence
+  of `snippet` says it. MCP's lists do mark it, which spares an agent a
+  read that would be refused.
 - **The text is never built.** `search.Hit.snippet` is an `Option`. For a
   private hit it's `None`, the snippet is never computed, and the compiler
   makes every consumer handle its absence.
@@ -75,6 +81,10 @@ returned a moment earlier.
   notebook in the statement that reads the text. A toggle, or a move into
   a private notebook, between the lookup and the read is refused too, and
   any later caller of `transcript_text` fails closed the same way.
+- **`get_adjacent_page`:** like `get_text`. It refuses right after it
+  resolves the notebook, before it looks for a neighboring page, so the
+  answer is the same whether or not one exists. It reads the found page's
+  text through `pages.transcript_text`.
 
 ## The residual risk
 
@@ -94,7 +104,11 @@ description and the server instructions say that the owner keeps this text
 from agents, and ask agents not to piece it together from searches. That
 steers a cooperative agent. It doesn't stop a hostile one. The hint next to
 the private control, in all three editors, tells the owner what an agent's
-search still shows.
+search still shows. Neither that hint nor the text shown where an owner
+creates an API key says yet that an agent can also list a private
+notebook's page count, its page numbers and which of its pages are
+transcribed (libarrie#7). Saying so means changing the web and native
+apps, which is left to a follow-up.
 
 ## What "private" doesn't do
 
