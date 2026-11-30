@@ -682,12 +682,13 @@ fn resolve_notebook(
         [notebook] -> Ok(notebook)
         [] -> {
           let names =
-            case within {
-              api_keys.AllNotebooks ->
-                notebooks.list(config.ctx.db, account, None, 50)
-              api_keys.OnlyNotebooks(ids) ->
-                notebooks.among(config.ctx.db, account, ids, 50)
-            }
+            notebooks.list_within(
+              config.ctx.db,
+              account,
+              within:,
+              after: None,
+              limit: 50,
+            )
             |> result.unwrap([])
             |> list.map(fn(n) { "\"" <> n.name <> "\"" })
           Error(

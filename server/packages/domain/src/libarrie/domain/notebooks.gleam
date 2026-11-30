@@ -9,6 +9,7 @@ import gleam/result
 import gleam/string
 import libarrie/database.{type Connection}
 import libarrie/domain/accounts
+import libarrie/domain/api_keys
 import libarrie/domain/context.{type Context}
 import libarrie/domain/error.{type AppError, db}
 import libarrie/domain/expiry
@@ -150,36 +151,39 @@ pub fn list(
   after_id: Option(String),
   limit: Int,
 ) -> Result(List(Notebook), AppError) {
-  use rows <- db(database.query(
+  list_within(
     conn,
-    select_notebook
-      <> " where n.account_id = $1::uuid and n.deleted_at is null
-           and ($2::uuid is null or n.id > $2::uuid)
-         order by n.id limit $3",
-    [
-      database.text(account_id),
-      database.nullable_text(after_id),
-      database.int(limit),
-    ],
-    decoder(),
-  ))
-  Ok(rows)
+    account_id,
+    within: api_keys.AllNotebooks,
+    after: after_id,
+    limit: limit,
+  )
 }
 
-/// The active notebooks among `ids`, ordered by ID, like `list`.
-pub fn among(
+/// Active notebooks that `within`, a caller's notebook limit, reaches,
+/// after `after_id`, ordered by ID (creation: IDs are UUIDv7). The limit
+/// is bound through `api_keys.notebooks_parameter`, so an empty limit
+/// lists none, and `AllNotebooks` lists every notebook (ADR 0018).
+pub fn list_within(
   conn: Connection,
   account_id: String,
-  ids: List(String),
-  limit: Int,
+  within within: api_keys.Notebooks,
+  after after_id: Option(String),
+  limit limit: Int,
 ) -> Result(List(Notebook), AppError) {
   use rows <- db(database.query(
     conn,
     select_notebook
       <> " where n.account_id = $1::uuid and n.deleted_at is null
-           and n.id = any($2::uuid[])
-         order by n.id limit $3",
-    [database.text(account_id), database.text_array(ids), database.int(limit)],
+           and ($2::uuid[] is null or n.id = any($2::uuid[]))
+           and ($3::uuid is null or n.id > $3::uuid)
+         order by n.id limit $4",
+    [
+      database.text(account_id),
+      api_keys.notebooks_parameter(within),
+      database.nullable_text(after_id),
+      database.int(limit),
+    ],
     decoder(),
   ))
   Ok(rows)
