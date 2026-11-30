@@ -1,6 +1,6 @@
-//// The MCP server (ADR 0012): lets an agent search a person's notes and read
-//// page text. Served by the API at `/mcp` with Streamable HTTP, through the
-//// gleam_mcp SDK.
+//// The MCP server (ADR 0012): lets an agent browse a person's notebooks,
+//// search their notes and read page text. Served by the API at `/mcp` with
+//// Streamable HTTP, through the gleam_mcp SDK.
 ////
 //// Every request is authenticated with `Authorization: Bearer`, carrying
 //// either an API key (`lbk_…`, created in Settings) or, when OAuth is
@@ -11,9 +11,11 @@
 //// provider as the authorization server.
 ////
 //// Tools are read-only and see only the authenticated person's notes.
-//// Results from private notebooks have no snippet, and `get_text` refuses
-//// their pages. Their owner keeps that text from agents, so the tools ask
-//// agents not to piece it together from searches (ADR 0017).
+//// Results from private notebooks have no snippet, and `get_text` and
+//// `get_adjacent_page` refuse their pages. The notebook and page lists show
+//// a private notebook's name and page numbers, never its text. Its owner
+//// keeps that text from agents, so the tools ask agents not to piece it
+//// together from searches (ADR 0017).
 ////
 //// An API key can expire, and can be limited to some of its owner's
 //// notebooks (ADR 0018). An expired key is refused like a revoked one. A
@@ -70,6 +72,12 @@ pub const path = settings.mcp_path
 const metadata_path = "/.well-known/oauth-protected-resource"
 
 const search_limit = 10
+
+/// How many items `list_notebooks` and `list_pages` return by default, and at
+/// most, as `/v1` does (DESIGN.md section 11).
+const default_list_limit = 50
+
+const max_list_limit = 100
 
 pub type Config {
   Config(
@@ -287,15 +295,19 @@ fn new_server(config: Config) -> Server {
     "Libarrie holds the user's handwritten notebooks as transcribed text. "
     <> "Use `search` to find pages, then `get_text` with the notebook and "
     <> "page number from a result to read the whole page. "
-    <> "Results from private notebooks have no snippet, and `get_text` refuses "
-    <> "their pages. Their owner keeps that text from agents, so don't use "
-    <> "searches to piece it together.",
+    <> "To browse, `list_notebooks` lists the notebooks, `list_pages` lists a "
+    <> "notebook's page numbers, and `get_adjacent_page` reads the page "
+    <> "before or after a page number. "
+    <> "Results from private notebooks have no snippet, and `get_text` and "
+    <> "`get_adjacent_page` refuse their pages. Their owner keeps that text "
+    <> "from agents, so don't use searches to piece it together.",
   )
   |> server.with_identity_authorization("authorization", authenticate(config, _))
   |> server.with_allowed_origins(config.allowed_origins)
   // Every tool or resource that returns note content (text, snippets or page
   // images, including thumbnails and image URLs) must honor a notebook's
   // `private` flag, and MCP never sets `private` or moves pages (ADR 0017).
+  // List results carry no text, descriptions or image URLs.
   // Every tool must also see only the notebooks its caller reaches (ADR
   // 0018): it gets a `Caller`, and applies `caller.notebooks` wherever it
   // resolves, searches, lists or reads a notebook or page.
@@ -350,6 +362,92 @@ fn new_server(config: Config) -> Server {
       ["notebook", "page"],
     ),
     fn(caller, arguments) { get_text(config, caller, arguments) },
+  )
+  |> tool(
+    config,
+    "list_notebooks",
+    "List Notebooks",
+    "List the user's notebooks, oldest first, with each one's ID, name, page "
+      <> "count and whether it's private. Pages in private notebooks can't be "
+      <> "read here. Returns up to `limit` notebooks, and a `next_cursor` to "
+      <> "pass for more.",
+    object_schema(
+      [
+        #(
+          "cursor",
+          string_schema(
+            "The `next_cursor` of the previous call, to list the notebooks after it. Leave out to start from the first.",
+          ),
+        ),
+        #("limit", limit_schema("notebooks")),
+      ],
+      [],
+    ),
+    fn(caller, arguments) { list_notebooks_tool(config, caller, arguments) },
+  )
+  |> tool(
+    config,
+    "list_pages",
+    "List Pages",
+    "List a notebook's page numbers in order, with whether each page has been "
+      <> "transcribed yet. Numbers can have gaps. Pages in private notebooks "
+      <> "are listed, but their text can't be read here. Returns up to `limit` "
+      <> "pages, and a `next_cursor` to pass for more.",
+    object_schema(
+      [
+        #("notebook", string_schema("The notebook's name or ID.")),
+        #(
+          "cursor",
+          string_schema(
+            "The `next_cursor` of the previous call, to list the pages after it. Leave out to start from the first.",
+          ),
+        ),
+        #("limit", limit_schema("pages")),
+      ],
+      ["notebook"],
+    ),
+    fn(caller, arguments) { list_pages_tool(config, caller, arguments) },
+  )
+  |> tool(
+    config,
+    "get_adjacent_page",
+    "Get Adjacent Page",
+    "Get the page before or after a page number in a notebook: its number and "
+      <> "transcribed text. Gaps in the numbering are skipped, and the number "
+      <> "needn't belong to a page. Pages in private notebooks are refused.",
+    object_schema(
+      [
+        #("notebook", string_schema("The notebook's name or ID.")),
+        #(
+          "page",
+          VObject([
+            #("type", VString("integer")),
+            #("minimum", VInt(1)),
+            #(
+              "description",
+              VString(
+                "A page number in the notebook, such as the page just read. It needn't belong to a page.",
+              ),
+            ),
+          ]),
+        ),
+        #(
+          "direction",
+          VObject([
+            #("type", VString("string")),
+            #("enum", VArray([VString("previous"), VString("next")])),
+            #(
+              "description",
+              VString(
+                "\"previous\" for the page before `page`, or \"next\" for the page after it.",
+              ),
+            ),
+          ]),
+        ),
+      ],
+      ["notebook", "page", "direction"],
+    ),
+    fn(caller, arguments) { get_adjacent_page(config, caller, arguments) },
   )
 }
 
@@ -581,42 +679,181 @@ fn get_text(config: Config, caller: Caller, arguments: Arguments) -> ToolResult 
         }
       }),
     )
-    // The text read checks the page's current notebook again, so a move out
-    // of the caller's limit, a privacy change or a move into a private
-    // notebook since the lookup is refused.
-    use text <- result.try(
-      pages.transcript_text(config.ctx.db, account, page, within: caller.notebooks)
+    use text <- result.try(page_text(config, account, caller, notebook, page))
+    Ok(#(text, page_value(notebook, number, text)))
+  })
+}
+
+fn list_notebooks_tool(
+  config: Config,
+  caller: Caller,
+  arguments: Arguments,
+) -> ToolResult {
+  respond({
+    use after <- result.try(notebook_cursor(arguments))
+    use limit <- result.try(list_limit(arguments))
+    use principal <- result.try(readable(config, caller.user_id))
+    use rows <- result.try(
+      notebooks.list_within(
+        config.ctx.db,
+        principal.account_id,
+        within: caller.notebooks,
+        after:,
+        limit:,
+      )
       |> result.map_error(message),
     )
-    case text {
-      // Answered like a missing page, never naming where it went.
-      pages.OutsideLimit -> Error(no_page(notebook, number))
-      pages.InPrivateNotebook(name) -> Error(private_refusal(name))
-      pages.NotTranscribed ->
-        Error(
-          "Page "
-          <> int.to_string(number)
-          <> " of \""
-          <> notebook.name
-          <> "\" hasn't been transcribed yet. Try again later.",
-        )
-      pages.Transcribed(text) ->
-        Ok(#(
-          text,
-          VObject([
-            #(
-              "notebook",
-              VObject([
-                #("id", VString(notebook.id)),
-                #("name", VString(notebook.name)),
-              ]),
-            ),
-            #("page", VInt(number)),
-            #("text", VString(text)),
-          ]),
-        ))
-    }
+    // Field by field: don't use `notebooks.to_json`, which carries the
+    // description and color. A description is the owner's own text (ADR
+    // 0017).
+    let listed =
+      list.map(rows, fn(notebook: Notebook) {
+        VObject([
+          #("id", VString(notebook.id)),
+          #("name", VString(notebook.name)),
+          #("page_count", VInt(notebook.page_count)),
+          #("private", jsonrpc.VBool(notebook.private)),
+        ])
+      })
+    let value =
+      VObject([
+        #("notebooks", VArray(listed)),
+        #("next_cursor", next_cursor(rows, limit, fn(n: Notebook) { n.id })),
+      ])
+    Ok(#(jsonrpc_text(value), value))
   })
+}
+
+fn list_pages_tool(config: Config, caller: Caller, arguments: Arguments) -> ToolResult {
+  respond({
+    use notebook <- result.try(required_string(arguments, "notebook"))
+    use after <- result.try(page_cursor(arguments))
+    use limit <- result.try(list_limit(arguments))
+    use principal <- result.try(readable(config, caller.user_id))
+    let account = principal.account_id
+    use notebook <- result.try(resolve_notebook(
+      config,
+      account,
+      caller.notebooks,
+      notebook,
+    ))
+    use rows <- result.try(
+      pages.list_entries(
+        config.ctx.db,
+        account,
+        notebook.id,
+        within: caller.notebooks,
+        after:,
+        limit:,
+      )
+      |> result.map_error(message),
+    )
+    let listed =
+      list.map(rows, fn(entry: pages.PageEntry) {
+        VObject([
+          #("page", VInt(entry.page_number)),
+          #("transcribed", jsonrpc.VBool(entry.transcribed)),
+        ])
+      })
+    let value =
+      VObject([
+        #(
+          "notebook",
+          VObject([
+            #("id", VString(notebook.id)),
+            #("name", VString(notebook.name)),
+            #("private", jsonrpc.VBool(notebook.private)),
+          ]),
+        ),
+        #("pages", VArray(listed)),
+        #(
+          "next_cursor",
+          next_cursor(rows, limit, fn(entry: pages.PageEntry) {
+            int.to_string(entry.page_number)
+          }),
+        ),
+      ])
+    Ok(#(jsonrpc_text(value), value))
+  })
+}
+
+fn get_adjacent_page(
+  config: Config,
+  caller: Caller,
+  arguments: Arguments,
+) -> ToolResult {
+  respond({
+    use notebook <- result.try(required_string(arguments, "notebook"))
+    use number <- result.try(page_number(arguments))
+    use direction <- result.try(direction(arguments))
+    use principal <- result.try(readable(config, caller.user_id))
+    let account = principal.account_id
+    use notebook <- result.try(resolve_notebook(
+      config,
+      account,
+      caller.notebooks,
+      notebook,
+    ))
+    // Refused before the lookup, as `get_text` does, so the answer is the
+    // same whether or not a neighboring page exists.
+    use <- bool.guard(notebook.private, Error(private_refusal(notebook.name)))
+    use found <- result.try(
+      pages.adjacent(
+        config.ctx.db,
+        account,
+        notebook.id,
+        number,
+        direction,
+        within: caller.notebooks,
+      )
+      |> result.map_error(message),
+    )
+    use page <- result.try(option.to_result(
+      found,
+      no_adjacent_page(notebook, number, direction),
+    ))
+    use text <- result.try(page_text(config, account, caller, notebook, page))
+    // The text block is the structured content, so it says which page this
+    // is, past any gap.
+    let value = page_value(notebook, page.page_number, text)
+    Ok(#(jsonrpc_text(value), value))
+  })
+}
+
+/// The text of a page that a lookup in `notebook` found. The read checks the
+/// page's current notebook again, so a move out of the caller's limit, a
+/// privacy change or a move into a private notebook since the lookup is
+/// refused.
+fn page_text(
+  config: Config,
+  account: String,
+  caller: Caller,
+  notebook: Notebook,
+  page: pages.Page,
+) -> Result(String, String) {
+  use text <- result.try(
+    pages.transcript_text(config.ctx.db, account, page, within: caller.notebooks)
+    |> result.map_error(message),
+  )
+  case text {
+    // Answered like a missing page, never naming where it went.
+    pages.OutsideLimit -> Error(no_page(notebook, page.page_number))
+    pages.InPrivateNotebook(name) -> Error(private_refusal(name))
+    pages.NotTranscribed -> Error(not_transcribed(notebook, page.page_number))
+    pages.Transcribed(text) -> Ok(text)
+  }
+}
+
+/// A page's text, as `get_text` and `get_adjacent_page` return it.
+fn page_value(notebook: Notebook, number: Int, text: String) -> Value {
+  VObject([
+    #(
+      "notebook",
+      VObject([#("id", VString(notebook.id)), #("name", VString(notebook.name))]),
+    ),
+    #("page", VInt(number)),
+    #("text", VString(text)),
+  ])
 }
 
 /// It states the owner's intent, because a helpful agent that's refused
@@ -637,6 +874,32 @@ fn no_page(notebook: Notebook, number: Int) -> String {
   <> int.to_string(number)
   <> ". It has "
   <> pages_phrase(notebook.page_count)
+  <> "."
+}
+
+/// It names the page, so an agent can step past it.
+fn not_transcribed(notebook: Notebook, number: Int) -> String {
+  "Page "
+  <> int.to_string(number)
+  <> " of \""
+  <> notebook.name
+  <> "\" hasn't been transcribed yet. Try again later."
+}
+
+fn no_adjacent_page(
+  notebook: Notebook,
+  number: Int,
+  direction: pages.Direction,
+) -> String {
+  "\""
+  <> notebook.name
+  <> "\" has no page "
+  <> case direction {
+    pages.Previous -> "before"
+    pages.Next -> "after"
+  }
+  <> " page "
+  <> int.to_string(number)
   <> "."
 }
 
@@ -740,21 +1003,98 @@ fn optional_argument(
 }
 
 fn page_number(arguments: Arguments) -> Result(Int, String) {
-  let number = case option.map(arguments, dict.get(_, "page")) {
-    Some(Ok(VInt(n))) -> Ok(n)
+  case whole_number(arguments, "page") {
+    // A larger number would wrap onto another page when it's bound.
+    Ok(Some(n)) if n >= 1 && n <= pages.max_page_number -> Ok(n)
+    _ -> Error("`page` is required and must be a page number (1 or more).")
+  }
+}
+
+/// A whole-number argument. A missing or null one, or a blank string, is
+/// `None`, and each caller decides what that means.
+fn whole_number(arguments: Arguments, name: String) -> Result(Option(Int), Nil) {
+  case option.map(arguments, dict.get(_, name)) {
+    Some(Ok(VInt(n))) -> Ok(Some(n))
     // Some clients send whole numbers as floats or strings.
     Some(Ok(jsonrpc.VFloat(f))) ->
       case int.to_float(float.truncate(f)) == f {
-        True -> Ok(float.truncate(f))
+        True -> Ok(Some(float.truncate(f)))
         False -> Error(Nil)
       }
-    Some(Ok(VString(s))) -> int.parse(string.trim(s))
-    _ -> Error(Nil)
+    Some(Ok(VString(s))) ->
+      case string.trim(s) {
+        "" -> Ok(None)
+        s -> int.parse(s) |> result.map(Some)
+      }
+    Some(Ok(jsonrpc.VNull)) | Some(Error(_)) | None -> Ok(None)
+    Some(Ok(_)) -> Error(Nil)
   }
-  case number {
-    // A larger number would wrap onto another page when it's bound.
-    Ok(n) if n >= 1 && n <= pages.max_page_number -> Ok(n)
-    _ -> Error("`page` is required and must be a page number (1 or more).")
+}
+
+/// `limit`: how many items a list returns.
+fn list_limit(arguments: Arguments) -> Result(Int, String) {
+  case whole_number(arguments, "limit") {
+    Ok(None) -> Ok(default_list_limit)
+    Ok(Some(n)) if n >= 1 && n <= max_list_limit -> Ok(n)
+    _ ->
+      Error(
+        "`limit` must be a whole number from 1 to "
+        <> int.to_string(max_list_limit)
+        <> ".",
+      )
+  }
+}
+
+/// `cursor` for `list_notebooks`: the notebook ID to list after, checked as
+/// `/v1` checks it. youid's parser would also accept forms that Postgres's
+/// `uuid` cast refuses, such as a `urn:uuid:` prefix.
+fn notebook_cursor(arguments: Arguments) -> Result(Option(String), String) {
+  case optional_argument(arguments, "cursor") {
+    Ok(None) -> Ok(None)
+    Ok(Some(value)) -> {
+      let value = string.trim(value)
+      case context.is_uuid(value) {
+        True -> Ok(Some(string.lowercase(value)))
+        False -> Error(bad_cursor())
+      }
+    }
+    Error(_) -> Error(bad_cursor())
+  }
+}
+
+/// `cursor` for `list_pages`: the page number to list after. It's a page
+/// number, so it's read like `page`, and 0 starts at the first page.
+fn page_cursor(arguments: Arguments) -> Result(Int, String) {
+  case whole_number(arguments, "cursor") {
+    Ok(None) -> Ok(0)
+    Ok(Some(n)) if n >= 0 && n <= pages.max_page_number -> Ok(n)
+    _ -> Error(bad_cursor())
+  }
+}
+
+fn bad_cursor() -> String {
+  "`cursor` must be the `next_cursor` of an earlier call. Leave it out to start from the beginning."
+}
+
+fn direction(arguments: Arguments) -> Result(pages.Direction, String) {
+  let value = case optional_argument(arguments, "direction") {
+    Ok(Some(value)) -> string.lowercase(string.trim(value))
+    _ -> ""
+  }
+  case value {
+    "previous" -> Ok(pages.Previous)
+    "next" -> Ok(pages.Next)
+    _ -> Error("`direction` must be \"previous\" or \"next\".")
+  }
+}
+
+/// The cursor that continues a list: the last item's when the call returned
+/// `limit` items, and null otherwise, as in `/v1`. So a list whose length is
+/// a multiple of `limit` ends with an empty call.
+fn next_cursor(rows: List(a), limit: Int, to_cursor: fn(a) -> String) -> Value {
+  case list.length(rows) == limit, list.last(rows) {
+    True, Ok(last) -> VString(to_cursor(last))
+    _, _ -> jsonrpc.VNull
   }
 }
 
@@ -779,6 +1119,26 @@ fn object_schema(
 
 fn string_schema(description: String) -> Value {
   VObject([#("type", VString("string")), #("description", VString(description))])
+}
+
+fn limit_schema(items: String) -> Value {
+  VObject([
+    #("type", VString("integer")),
+    #("minimum", VInt(1)),
+    #("maximum", VInt(max_list_limit)),
+    #(
+      "description",
+      VString(
+        "How many "
+        <> items
+        <> " to return, at most "
+        <> int.to_string(max_list_limit)
+        <> ". Defaults to "
+        <> int.to_string(default_list_limit)
+        <> ".",
+      ),
+    ),
+  ])
 }
 
 /// Tool failures go back to the agent as tool errors it can read and act
