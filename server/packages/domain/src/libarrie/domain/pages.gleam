@@ -205,6 +205,11 @@ pub fn get(
   Ok(page)
 }
 
+/// The largest page number the `integer` column holds. Refuse a larger
+/// number before binding it: the driver wraps it silently, so it would
+/// match another page.
+pub const max_page_number = 2_147_483_647
+
 /// The active page with this number in an active notebook.
 pub fn by_number(
   conn: Connection,
