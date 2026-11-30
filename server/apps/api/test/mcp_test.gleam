@@ -283,6 +283,16 @@ pub fn an_agent_searches_and_reads_pages_with_an_api_key_test() {
   let assert #(no_page, True) =
     call(c, "get_text", [#("notebook", VString("Field Notes")), #("page", VInt(9))])
   let assert True = string.contains(no_page, "has no page 9")
+  // The `integer` column's largest number is a page number. A larger one is
+  // refused, never wrapped onto page 1 (2^32 + 1) or a negative number.
+  let assert #(no_page, True) =
+    call(c, "get_text", [#("notebook", VString("Field Notes")), #("page", VInt(2_147_483_647))])
+  let assert True = string.contains(no_page, "has no page 2147483647")
+  list.each([2_147_483_648, 4_294_967_297], fn(number) {
+    let assert #(refused, True) =
+      call(c, "get_text", [#("notebook", VString("Field Notes")), #("page", VInt(number))])
+    let assert "`page` is required and must be a page number (1 or more)." = refused
+  })
   let assert #(_, True) = call(c, "get_text", [#("notebook", VString("Field Notes"))])
   let assert #(_, True) = call(c, "search", [])
   // Another person's key never sees these notes.

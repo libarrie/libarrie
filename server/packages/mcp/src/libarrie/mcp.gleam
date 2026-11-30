@@ -751,7 +751,8 @@ fn page_number(arguments: Arguments) -> Result(Int, String) {
     _ -> Error(Nil)
   }
   case number {
-    Ok(n) if n >= 1 -> Ok(n)
+    // A larger number would wrap onto another page when it's bound.
+    Ok(n) if n >= 1 && n <= pages.max_page_number -> Ok(n)
     _ -> Error("`page` is required and must be a page number (1 or more).")
   }
 }
