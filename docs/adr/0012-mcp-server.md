@@ -3,8 +3,8 @@
 Status: accepted
 
 People want to use their notes from an AI agent of their choice. Libarrie
-serves a Model Context Protocol server that lets an agent search a person's
-notes and read page text, and nothing else.
+serves a Model Context Protocol server that lets an agent browse a person's
+notebooks, search their notes and read page text, and nothing else.
 
 ## Where it runs
 
@@ -98,30 +98,58 @@ starts publishing notifications or asking clients for input.
 
 ## Tools
 
-All three tools are read-only (`readOnlyHint`). They see only the
-authenticated person's notes and never run as tasks. A key limited to some
-notebooks sees only those, and every other notebook seems not to exist to
-it (ADR 0018).
+Every tool is read-only (`readOnlyHint`). They see only the authenticated
+person's notes and never run as tasks. A key limited to some notebooks sees
+only those, and every other notebook seems not to exist to it (ADR 0018).
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
 | `get_me` | none | User ID, name, email; account ID and status |
 | `search` | `query`; optional `notebook` | Up to 10 pages: notebook (ID, name), page number, snippet. Pages in private notebooks come without a snippet (ADR 0017) |
 | `get_text` | `notebook`, `page` | The page's selected transcript text. Pages in private notebooks are refused (ADR 0017) |
+| `list_notebooks` | optional `cursor`, `limit` | The notebooks, oldest first: ID, name, page count and `private`; `next_cursor` |
+| `list_pages` | `notebook`; optional `cursor`, `limit` | The notebook (ID, name, `private`) and its pages in number order: page number and `transcribed`; `next_cursor` |
+| `get_adjacent_page` | `notebook`, `page`, `direction` (`previous` or `next`) | The nearest page before or after `page`: its number and selected transcript text. Pages in private notebooks are refused (ADR 0017) |
 
 - **Naming a notebook:** `notebook` takes a notebook ID, or a name matched
   ignoring case and surrounding spaces. Names aren't unique:
   - a name shared by several notebooks returns their IDs to choose from;
   - an unknown name lists the person's notebooks.
 - **Search** is the same hybrid search as `/v1/search`, with the same rate
-  limit and query-embedding budget.
+  limit and query-embedding budget. Tool calls other than `search` aren't
+  rate-limited, unlike `/v1`, which charges every request to the account's
+  `requests` limit.
+- **Browsing:**
+  - `list_notebooks` lists the notebooks outside the trash, oldest first.
+    `list_pages` lists a notebook's pages outside the trash, in page-number
+    order. Page numbers can have gaps, left by trashed or unused numbers.
+  - Both take `limit`, 1 to 100 and 50 by default, as `/v1` does, but a
+    `limit` outside that range is an error rather than clamped. Both return
+    `next_cursor`: the last notebook's ID or page number when the call
+    returned `limit` items, and null otherwise. Passing it as `cursor`
+    continues the list, so a list whose length is a multiple of `limit`
+    ends with an empty call.
+  - A page-number cursor can skip or repeat a page if the notebook is
+    renumbered, or a page moves in or out of it, between calls. Unlike
+    `/v1`'s page list, `list_pages` returns no `numbering_revision` that
+    would show it. Listing again from the start gives the current pages.
+  - `get_adjacent_page` skips gaps, and its `page` needn't belong to a
+    page, so an agent can step past a gap, or past a page trashed since it
+    last looked. Its text block is the structured content as JSON, so it
+    says which page it landed on. `get_text`'s text block is the page's
+    text alone.
+- **Private notebooks in lists:** `list_notebooks` and `list_pages` show a
+  private notebook's ID, name, page count and page numbers, mark it
+  `private`, and say whether each page is `transcribed`. Neither returns
+  text, a description or page images, from any notebook (ADR 0017).
 - **Errors come back as tool errors**, which the agent can read and act on.
-  This covers bad arguments, a missing page, a page not transcribed yet, a
-  page in a private notebook (ADR 0017), and a blocked or closed account.
+  This covers bad arguments, including a bad cursor or limit, a missing
+  page, no page before or after the given one, a page not transcribed yet,
+  a page in a private notebook (ADR 0017), and a blocked or closed account.
   Results carry both a text block and structured content.
 - **Blocked accounts** (ADR 0011) still authenticate. `get_me` reports the
-  status, and `search` and `get_text` refuse. Closed accounts are refused
-  the same way.
+  status, and every other tool refuses. Closed accounts are refused the
+  same way.
 
 ## Release
 
@@ -131,7 +159,3 @@ with its dependencies, used by the SDK's client. The Gleam build stages
 install git to fetch the git dependencies. The license gate now also reads
 `licenses` from `mix.exs`, because `ssl_verify_fun` (MIT) declares it only
 there.
-
-## Not yet built
-
-- More tools, such as listing notebooks and pages.
