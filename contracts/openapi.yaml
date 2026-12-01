@@ -116,7 +116,12 @@ components:
         description: {type: string, maxLength: 2000}
         color: {type: string, pattern: "^(#[0-9A-Fa-f]{6})?$", description: "#RRGGBB; an empty string clears the color"}
         # No default: on PATCH an omitted flag keeps the current value.
-        private: {type: boolean, description: "Omitted or null: false on create, unchanged on update."}
+        private: {type: boolean, description: "Omitted or null: the account's new_notebooks_private on create (false unless the owner turns it on; ADR 0019), unchanged on update."}
+    Settings:
+      type: object
+      properties:
+        auto_process_deferred: {type: boolean, description: "Admit pages uploaded for later processing automatically, as capacity allows (ADR 0008)"}
+        new_notebooks_private: {type: boolean, description: "Whether a notebook created without private is private (ADR 0019). Servers older than ADR 0019 omit it"}
     SearchResponse:
       type: object
       required: [search_mode, index_migration_pending, results]
@@ -258,13 +263,19 @@ paths:
   /v1/settings:
     get:
       summary: Account preferences
-      responses: {"200": {description: "auto_process_deferred"}}
+      responses: {"200": {description: Preferences, content: {application/json: {schema: {$ref: "#/components/schemas/Settings"}}}}}
     put:
       summary: Change account preferences
-      description: "auto_process_deferred (default false): admit pages uploaded for later processing automatically, as capacity allows, through the same contract as process-deferred."
+      description: "auto_process_deferred (default false): admit pages uploaded for later processing automatically, as capacity allows, through the same contract as process-deferred. new_notebooks_private (default false): whether a notebook created without private is private (ADR 0019); changing it changes no existing notebook. Each setting changes only when its key is sent."
       requestBody:
-        content: {application/json: {schema: {type: object, properties: {auto_process_deferred: {type: boolean}}}}}
-      responses: {"200": {description: Updated preferences}}
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                auto_process_deferred: {type: boolean, description: "Omitted or null leaves the setting unchanged"}
+                new_notebooks_private: {type: boolean, description: "Omitted or null leaves the setting unchanged"}
+      responses: {"200": {description: Updated preferences, content: {application/json: {schema: {$ref: "#/components/schemas/Settings"}}}}}
   /v1/usage:
     get:
       summary: Limits, usage, coverage, lifetime allowance, credits and recovery holds

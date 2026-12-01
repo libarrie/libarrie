@@ -223,7 +223,8 @@ pub fn input_decoder() -> decode.Decoder(NotebookInput) {
     decode.optional(decode.string),
   )
   use color <- decode.optional_field("color", None, decode.optional(decode.string))
-  // Omitted or null: false on create, unchanged on update.
+  // Omitted or null: the account's default for new notebooks on create (ADR
+  // 0019), unchanged on update.
   use private <- decode.optional_field("private", None, decode.optional(decode.bool))
   decode.success(NotebookInput(name:, description:, color:, private:))
 }
@@ -264,6 +265,17 @@ fn is_hex_color(value: String) -> Bool {
 }
 
 /// Create a notebook, enforcing the optional notebook-count limit.
+///
+/// An omitted or null `private` takes the account's default for new
+/// notebooks (ADR 0019), and an explicit value wins. The insert reads the
+/// default after `accounts.lock_active` has locked the account row in this
+/// transaction, so a concurrent settings change applies wholly before or
+/// after this create. An idempotent replay returns the notebook as it was
+/// first created.
+///
+/// Every path that creates a notebook must go through here, so the default
+/// applies everywhere. An import, a "duplicate notebook" action or a
+/// starter notebook that inserted directly would skip it.
 pub fn create(
   conn: Connection,
   config: context.Config,
@@ -283,7 +295,8 @@ pub fn create(
   use _ <- db(database.execute(
     conn,
     "insert into notebooks (id, account_id, name, description, color, private)
-     values ($1::uuid, $2::uuid, $3, $4, nullif($5, ''), coalesce($6, false))",
+     values ($1::uuid, $2::uuid, $3, $4, nullif($5, ''),
+             coalesce($6, (select new_notebooks_private from accounts where id = $2::uuid)))",
     [
       database.text(id),
       database.text(account_id),

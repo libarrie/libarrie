@@ -12,12 +12,12 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import libarrie/database
+import libarrie/domain/account_settings
 import libarrie/domain/accounts
 import libarrie/domain/admin
 import libarrie/domain/api_keys
 import libarrie/domain/closure
 import libarrie/domain/context
-import libarrie/domain/deferred
 import libarrie/domain/error.{type AppError}
 import libarrie/domain/exports
 import libarrie/domain/moderation
@@ -477,7 +477,7 @@ fn route(web: Web, req: wisp.Request, s: Session) -> wisp.Response {
     }
     ["usage"], Get -> usage(web, req, s)
     ["settings"], Get -> {
-      let automatic = deferred.get(web.ctx, account) |> result.map(fn(d) { d.auto_process_deferred }) |> result.unwrap(False)
+      let automatic = account_settings.get(web.ctx, account) |> result.map(fn(d) { d.auto_process_deferred }) |> result.unwrap(False)
       ui.page(web, req, shell(req, "Settings", Some(s), "settings"), views.settings_page(ui.theme(req), automatic, s.csrf_token, flash(web, req)), 200)
     }
     ["settings", "api-keys"], Get ->
@@ -530,7 +530,9 @@ fn route(web: Web, req: wisp.Request, s: Session) -> wisp.Response {
     ["settings", "processing"], Post -> {
       use form <- with_form(web, req, s)
       let enabled = form_field(form, "auto_process_deferred") == Some("true")
-      case deferred.update(web.ctx, account, Some(enabled)) {
+      let change =
+        account_settings.Change(auto_process_deferred: Some(enabled), new_notebooks_private: None)
+      case account_settings.update(web.ctx, account, change) {
         Ok(_) -> ui.redirect(web, req, "/settings?done=settings_saved")
         Error(e) -> app_error(web, req, s, e)
       }

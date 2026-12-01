@@ -16,11 +16,11 @@ import libarrie/api/auth.{type Auth}
 import libarrie/web
 import libarrie/web/config.{type Web}
 import libarrie/database
+import libarrie/domain/account_settings
 import libarrie/domain/accounts.{type Principal}
 import libarrie/domain/closure
 import libarrie/domain/context.{type Context}
 import libarrie/domain/derived
-import libarrie/domain/deferred
 import libarrie/domain/entitlements
 import libarrie/domain/exports
 import libarrie/domain/error.{type AppError}
@@ -322,10 +322,11 @@ fn v1(
   let account = principal.account_id
   case segments, req.method {
     ["me"], Get -> ok(accounts.me_json(principal))
-    ["settings"], Get -> deferred.get(ctx, account) |> result.map(deferred.settings_json) |> result.try(ok)
+    ["settings"], Get ->
+      account_settings.get(ctx, account) |> result.map(account_settings.to_json) |> result.try(ok)
     ["settings"], Put -> {
-      use enabled <- json_body(req, deferred.decoder())
-      deferred.update(ctx, account, enabled) |> result.map(deferred.settings_json) |> result.try(ok)
+      use change <- json_body(req, account_settings.change_decoder())
+      account_settings.update(ctx, account, change) |> result.map(account_settings.to_json) |> result.try(ok)
     }
     ["usage"], Get -> quota.usage_json(ctx.db, ctx.config, account) |> result.try(ok)
 
