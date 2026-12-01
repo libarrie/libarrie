@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -70,6 +71,12 @@ fun describeStatus(status: String): StatusInfo = when (status) {
     else -> StatusInfo(status.replace('_', ' '), Icons.Outlined.Info, StatusInfo.Kind.Muted)
 }
 
+/**
+ * Marks a private notebook in the notebook list. It's a notebook attribute,
+ * not a processing status, so [describeStatus] doesn't list it (ADR 0019).
+ */
+val privateNotebook = StatusInfo("Private", Icons.Outlined.Lock, StatusInfo.Kind.Muted)
+
 fun isProcessing(status: String) = status in setOf("queued", "accepted", "validating", "recognizing", "indexing", "awaiting_upload")
 
 @Composable
@@ -83,12 +90,22 @@ fun kindColor(kind: StatusInfo.Kind): Color {
     }
 }
 
+/** A processing status: its own TalkBack stop, read as "Status: …". */
 @Composable
 fun StatusBadge(status: String, modifier: Modifier = Modifier) {
     val info = describeStatus(status)
+    StatusBadge(info, modifier.semantics(mergeDescendants = true) { contentDescription = "Status: ${info.label}" })
+}
+
+/**
+ * A badge in the status style with no semantics node of its own. Inside a
+ * row that merges its descendants, such as a clickable list item, its word
+ * joins the row's announcement.
+ */
+@Composable
+fun StatusBadge(info: StatusInfo, modifier: Modifier = Modifier) {
     val color = kindColor(info.kind)
-    Row(modifier.semantics(mergeDescendants = true) { contentDescription = "Status: ${info.label}" },
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Icon(info.icon, contentDescription = null, tint = color, modifier = Modifier.size(16.dp))
         Text(info.label, color = color, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
     }

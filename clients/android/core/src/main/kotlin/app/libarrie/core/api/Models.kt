@@ -85,7 +85,27 @@ data class Usage(
 }
 
 /** Account preferences stored by the server. */
-@Serializable data class ServerSettings(val autoProcessDeferred: Boolean)
+@Serializable
+data class ServerSettings(
+    val autoProcessDeferred: Boolean,
+    /**
+     * Whether a new notebook starts private (ADR 0019). A server older than
+     * the setting sends none: the app shows no switch and new notebooks start
+     * off.
+     */
+    val newNotebooksPrivate: Boolean? = null,
+) {
+    /** The switch a new-notebook editor starts from. A response without the key reads as off. */
+    val newNotebooksStartPrivate: Boolean get() = newNotebooksPrivate ?: false
+
+    /**
+     * The value a save stored. A response without the key comes from a server
+     * that ignored it, such as an old replica during a rolling deploy, so this
+     * throws, and the switch goes back with this message.
+     */
+    fun savedNewNotebooksPrivate(): Boolean = newNotebooksPrivate
+        ?: throw ApiError(200, "setting_not_saved", "This server can't save a default for new notebooks yet. Try again later.")
+}
 
 @Serializable data class NotebookRef(val id: String, val name: String)
 

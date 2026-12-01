@@ -68,10 +68,20 @@ import kotlinx.coroutines.launch
 /**
  * Create or edit a notebook's name, description, color and privacy. The
  * fields live in one [NotebookDraft], which `core` tests: it starts from the
- * notebook being edited and builds the request a save sends.
+ * notebook being edited, or from the account's default for a new one, and
+ * builds the request a save sends.
  */
-class NotebookEditor(val editing: Notebook?) {
-    private var draft by mutableStateOf(NotebookDraft.of(editing))
+class NotebookEditor private constructor(val editing: Notebook?, start: NotebookDraft) {
+    /** Edits [notebook]: every field, privacy included, starts from it. */
+    constructor(notebook: Notebook) : this(notebook, NotebookDraft.of(notebook))
+
+    /**
+     * Creates a notebook whose switch starts from the account's default for
+     * new notebooks, so no caller can open one without stating it.
+     */
+    constructor(newNotebooksPrivate: Boolean) : this(null, NotebookDraft.new(newNotebooksPrivate))
+
+    private var draft by mutableStateOf(start)
     var name: String
         get() = draft.name
         set(value) { draft = draft.copy(name = value) }
@@ -97,6 +107,9 @@ class NotebooksViewModel(private val container: AppContainer) : ViewModel() {
     var loading by mutableStateOf(false)
     var message by mutableStateOf<Message?>(null)
     var editor by mutableStateOf<NotebookEditor?>(null)
+    /** True while "New notebook" reads the account's default. */
+    var opening by mutableStateOf(false)
+        private set
 
     fun load() = viewModelScope.launch {
         val api = container.services?.api ?: return@launch
@@ -108,6 +121,30 @@ class NotebooksViewModel(private val container: AppContainer) : ViewModel() {
             message = StatusInfo.Kind.Danger to describe(e)
         } finally {
             loading = false
+        }
+    }
+
+    /**
+     * Opens a new-notebook editor whose switch starts from the account's
+     * default, read on each tap, so a change made in Settings or on another
+     * device applies. When the read fails, no editor opens and the error shows
+     * at the top of the list: an editor that dropped the default could make
+     * public a notebook the owner meant to be private. A tap while an editor
+     * is open or opening does nothing, so it can't replace one the owner is
+     * typing in.
+     */
+    fun newNotebook() {
+        if (editor != null || opening) return
+        val api = container.services?.api ?: return
+        opening = true
+        viewModelScope.launch {
+            try {
+                editor = NotebookEditor(newNotebooksPrivate = api.settings().newNotebooksStartPrivate)
+            } catch (e: Exception) {
+                message = StatusInfo.Kind.Danger to describe(e)
+            } finally {
+                opening = false
+            }
         }
     }
 
@@ -162,7 +199,7 @@ fun NotebooksScreen(container: AppContainer, nav: NavController) {
     Scaffold(topBar = {
         TopAppBar(title = { Text("Notebooks") }, actions = {
             IconButton(onClick = { nav.navigate(Routes.capture()) }) { Icon(Icons.Outlined.CameraAlt, "Add pages") }
-            IconButton(onClick = { model.editor = NotebookEditor(null) }) { Icon(Icons.Outlined.Add, "New notebook") }
+            IconButton(onClick = { model.newNotebook() }, enabled = !model.opening) { Icon(Icons.Outlined.Add, "New notebook") }
         })
     }) { padding ->
         PullToRefreshBox(isRefreshing = model.loading, onRefresh = { model.load() }, modifier = Modifier.padding(padding)) {
@@ -173,7 +210,15 @@ fun NotebooksScreen(container: AppContainer, nav: NavController) {
                 }
                 items(model.notebooks, key = { it.id }) { notebook ->
                     ListItem(
-                        headlineContent = { Text(notebook.name) },
+                        headlineContent = {
+                            // The badge has no semantics node, so the item's
+                            // clickable merges its word into the row: TalkBack
+                            // reads "Diary, Private, …" in one stop.
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(notebook.name, Modifier.weight(1f, fill = false))
+                                if (notebook.private) StatusBadge(privateNotebook)
+                            }
+                        },
                         supportingContent = {
                             Column {
                                 if (notebook.description.isNotEmpty()) Text(notebook.description, maxLines = 2)
