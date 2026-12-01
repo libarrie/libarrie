@@ -97,8 +97,55 @@ import Testing
 }
 
 @Suite struct SettingsFixtureTests {
+    func settings(_ body: String) throws -> ServerSettings {
+        try JSON.decoder.decode(ServerSettings.self, from: Data(body.utf8))
+    }
+
     @Test func serverSettings() throws {
         let settings = try JSON.decoder.decode(ServerSettings.self, from: fixture("settings").body)
         #expect(settings.autoProcessDeferred == false)
+        #expect(settings.newNotebooksPrivate == false)
+        #expect(settings.newNotebooksStartPrivate == false)
+    }
+
+    @Test func olderServerSettingsDecode() throws {
+        let older = try settings(#"{"auto_process_deferred":true}"#)
+        #expect(older.autoProcessDeferred == true)
+        #expect(older.newNotebooksPrivate == nil)
+        #expect(older.newNotebooksStartPrivate == false)
+        // The rule a new-notebook editor starts from.
+        #expect(try settings(#"{"auto_process_deferred":false,"new_notebooks_private":true}"#).newNotebooksStartPrivate)
+    }
+
+    @Test func eachSettingsSaveSendsOnlyItsSetting() async throws {
+        let transport = ScriptedTransport { _ in try fixture("settings") }
+        let api = APIClient(baseURL: URL(string: "http://localhost:8080")!, transport: transport, tokens: StaticTokens())
+        _ = try await api.updateSettings(newNotebooksPrivate: true)
+        _ = try await api.updateSettings(autoProcessDeferred: false)
+        let sent = transport.sent
+        #expect(sent.map(\.httpMethod) == ["PUT", "PUT"])
+        #expect(sent.map { $0.url?.path() } == ["/v1/settings", "/v1/settings"])
+        let newNotebooks = body(sent[0])
+        #expect(Array(newNotebooks.keys) == ["new_notebooks_private"])
+        #expect(newNotebooks["new_notebooks_private"] as? Bool == true)
+        let processing = body(sent[1])
+        #expect(Array(processing.keys) == ["auto_process_deferred"])
+        #expect(processing["auto_process_deferred"] as? Bool == false)
+    }
+
+    @Test func settingsSavesWithoutTheKeyFail() async throws {
+        func save(answer: String) async throws -> ServerSettings {
+            let transport = ScriptedTransport { _ in (200, Data(answer.utf8)) }
+            let api = APIClient(baseURL: URL(string: "http://localhost:8080")!, transport: transport, tokens: StaticTokens())
+            return try await api.updateSettings(newNotebooksPrivate: true)
+        }
+        let saved = try await save(answer: #"{"auto_process_deferred":false,"new_notebooks_private":true}"#)
+        #expect(try saved.savedNewNotebooksPrivate() == true)
+        // An older replica ignores the key and answers without it.
+        let ignored = try await save(answer: #"{"auto_process_deferred":false}"#)
+        #expect(throws: APIError(status: 200, code: "setting_not_saved",
+                                 message: "This server can't save a default for new notebooks yet. Try again later.")) {
+            try ignored.savedNewNotebooksPrivate()
+        }
     }
 }

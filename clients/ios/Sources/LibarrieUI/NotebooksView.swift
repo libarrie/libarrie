@@ -9,20 +9,28 @@ import SwiftUI
     var name: String
     var description: String
     var color: String
-    /// Starts from the saved flag, so a save that only renames keeps it.
+    /// Starts from the saved flag, so a save that only renames keeps it. A
+    /// new notebook starts from the account's default (ADR 0019).
     var isPrivate: Bool
     var error: String?
     /// Set by a save that succeeded but didn't make the notebook private.
     var notice: String?
     var saving = false
 
-    init(editing: Notebook?) {
+    private init(_ editing: Notebook?, isPrivate: Bool) {
         self.editing = editing
         name = editing?.name ?? ""
         description = editing?.description ?? ""
         color = editing?.color?.lowercased() ?? ""
-        isPrivate = editing?.private ?? false
+        self.isPrivate = isPrivate
     }
+
+    /// Edits a notebook: every field, privacy included, starts from it.
+    convenience init(editing: Notebook) { self.init(editing, isPrivate: editing.isPrivate) }
+
+    /// Creates a notebook whose toggle starts from the account's default for
+    /// new notebooks, so no caller can open one without stating it.
+    convenience init(newNotebooksPrivate: Bool) { self.init(nil, isPrivate: newNotebooksPrivate) }
 
     var canSave: Bool { !name.trimmingCharacters(in: .whitespaces).isEmpty && name.count <= 200 && !saving }
 
@@ -49,6 +57,8 @@ import SwiftUI
     /// A warning from the last save, shown until the next successful load.
     var notice: String?
     var editor: NotebookEditor?
+    /// True while "New notebook" reads the account's default.
+    var openingEditor = false
 
     init(app: AppModel) { self.app = app }
 
@@ -67,6 +77,24 @@ import SwiftUI
             notebooks = all
             error = nil
             notice = nil
+        } catch {
+            self.error = describe(error)
+        }
+    }
+
+    /// Opens a new-notebook editor whose toggle starts from the account's
+    /// default, read on each tap, so a change made in Settings or on another
+    /// device applies. When the read fails, no editor opens and the error
+    /// shows at the top of the list: an editor that dropped the default
+    /// could make public a notebook the owner meant to be private. A tap
+    /// while an editor is open or opening does nothing, so it can't replace
+    /// one the owner is typing in.
+    func newNotebook() async {
+        guard editor == nil, !openingEditor, let api = app.services?.api else { return }
+        openingEditor = true
+        defer { openingEditor = false }
+        do {
+            editor = NotebookEditor(newNotebooksPrivate: try await api.settings().newNotebooksStartPrivate)
         } catch {
             self.error = describe(error)
         }
@@ -116,7 +144,10 @@ struct NotebooksView: View {
                     HStack(spacing: 12) {
                         NotebookDot(hex: notebook.color)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(notebook.name).font(.headline)
+                            HStack(spacing: 8) {
+                                Text(notebook.name).font(.headline)
+                                if notebook.isPrivate { StatusBadge.privateNotebook }
+                            }
                             if !notebook.description.isEmpty {
                                 Text(notebook.description).font(.subheadline).foregroundStyle(Brand.textMuted).lineLimit(2)
                             }
@@ -132,7 +163,8 @@ struct NotebooksView: View {
         .task { if model.notebooks.isEmpty { await model.load() } }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button { model.editor = NotebookEditor(editing: nil) } label: { Label("New notebook", systemImage: "plus") }
+                Button { Task { await model.newNotebook() } } label: { Label("New notebook", systemImage: "plus") }
+                    .disabled(model.openingEditor)
             }
             ToolbarItem {
                 Button { navigator.startCapture(notebook: nil) } label: { Label("Add pages", systemImage: "camera") }

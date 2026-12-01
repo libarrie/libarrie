@@ -92,6 +92,25 @@ public struct Usage: Codable, Sendable, Equatable {
 public struct ServerSettings: Codable, Sendable, Equatable {
     /// Admit pages uploaded for later processing automatically as allowance allows.
     public var autoProcessDeferred: Bool
+    /// Whether a new notebook starts private (ADR 0019). A server older than
+    /// the setting sends none: the app shows no toggle and new notebooks
+    /// start off.
+    public var newNotebooksPrivate: Bool?
+
+    /// The toggle a new-notebook editor starts from. A response without the
+    /// key reads as off.
+    public var newNotebooksStartPrivate: Bool { newNotebooksPrivate ?? false }
+
+    /// The value a save stored. A response without the key comes from a
+    /// server that ignored it, such as an old replica during a rolling
+    /// deploy, so it throws, and the toggle goes back with this message.
+    public func savedNewNotebooksPrivate() throws -> Bool {
+        guard let saved = newNotebooksPrivate else {
+            throw APIError(status: 200, code: "setting_not_saved",
+                           message: "This server can't save a default for new notebooks yet. Try again later.")
+        }
+        return saved
+    }
 }
 
 public struct NotebookRef: Codable, Sendable, Equatable, Hashable {
@@ -112,6 +131,9 @@ public struct Notebook: Codable, Sendable, Equatable, Identifiable, Hashable {
     public var numberingRevision: Int
     public var pageCount: Int
     public var deletedAt: String?
+
+    /// Nil, from a server older than private notebooks, reads as not private.
+    public var isPrivate: Bool { self.private ?? false }
 }
 
 public struct NotebookList: Codable, Sendable {
