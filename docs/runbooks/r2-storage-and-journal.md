@@ -110,6 +110,7 @@ account lifecycle changes made after the database recovery point.
    comes from the MCP server.
 6. Review any `CONFLICT` lines, then start the worker and API.
 7. Tell account owners the recovery point. Ask them to re-check which
-   notebooks are private, to move again any pages they moved after it, and
-   to revoke again any API key they revoked after it, because revoking
-   records no journal intent. Unblock `/mcp` once they have.
+   notebooks are private and their default for new notebooks, to move
+   again any pages they moved after it, and to revoke again any API key
+   they revoked after it, because revoking records no journal intent.
+   Unblock `/mcp` once they have.

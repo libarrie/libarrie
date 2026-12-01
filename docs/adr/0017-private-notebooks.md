@@ -16,10 +16,11 @@ flag can be set from the API, the web UI and both native apps.
   (`database/migrations/0002_notebook_private.sql`). Existing notebooks
   stay public.
 - **API:** every notebook object has `private`. `POST /v1/notebooks` and
-  `PATCH /v1/notebooks/{id}` accept it. An omitted or null `private` is
-  false on create and no change on update, and PATCH keeps its If-Match
-  rules. The OpenAPI input declares no default, so a generated client
-  can't send false with every rename.
+  `PATCH /v1/notebooks/{id}` accept it. An omitted or null `private` takes
+  the account's default for new notebooks on create (ADR 0019), which is
+  off unless the owner turns it on, and is no change on update. PATCH keeps
+  its If-Match rules. The OpenAPI input declares no default, so a generated
+  client can't send false with every rename.
 - **Read at query time.** Nothing about privacy is stored in the search
   index, its releases, jobs or the content-change log. A change applies
   from the next query, both ways, with no reindexing.
@@ -28,8 +29,11 @@ flag can be set from the API, the web UI and both native apps.
   - The web forms post a `private_shown` marker with the checkbox. The
     server reads the box only when the marker is there, so a form without
     the control can't make a notebook public.
-  - The native editors start their toggle from the saved flag and always
-    send it, so a save that only renames keeps it.
+  - The account's default for new notebooks is under Settings on the web
+    and in both apps (ADR 0019).
+  - The native editors start their toggle from the saved flag, and a new
+    notebook's toggle from that default. They always send it, so a save
+    that only renames keeps it.
 
 ## What it hides, and what stays visible
 
@@ -213,10 +217,11 @@ re-check while agents can't reach them.
    - A bare 503 can be the ingress controller's own answer while the API
      has no ready pods.
 3. **After `journal-replay`,** tell account owners the recovery point. Ask
-   them to re-check which notebooks are private, to move again any pages
-   they moved after it, and to revoke again any API key they revoked after
-   it (Settings › Manage API keys). Revoking a key records no journal
-   intent, so the restore brings the key back and `/mcp` would accept it.
+   them to re-check which notebooks are private and their default for new
+   notebooks (Settings), to move again any pages they moved after it, and
+   to revoke again any API key they revoked after it (Settings › Manage API
+   keys). Revoking a key records no journal intent, so the restore brings
+   the key back and `/mcp` would accept it.
 4. **Unblock `/mcp`** once they have: remove the Caddyfile line and restart
    `caddy`, or delete the block's Ingress, Service and Deployment.
 
@@ -290,8 +295,9 @@ every result; it is illustrative.
 ## Out of scope
 
 - Hiding text from the owner's own reads and exports (above).
-- Hiding the notebook name, per-page privacy, an account-wide default,
-  privacy per API key, and a "private" badge in notebook lists.
+- Hiding the notebook name, per-page privacy and privacy per API key. ADR
+  0019 adds a "Private" badge in notebook lists and an account-wide
+  default for new notebooks.
 - Keeping private notebooks out of OCR, indexing or embedding. They stay
   searchable, and only the text in results is withheld.
 - Advertising support in `GET /v1/client-configuration`, so the native

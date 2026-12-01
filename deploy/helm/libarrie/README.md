@@ -161,6 +161,14 @@ After going back to a release from before API key expiry and notebook
 limits, API keys created since stop working there, so owners create new
 ones (ADR 0018).
 
+Before going back to a release from before the default for new notebooks,
+tell account owners that new notebooks will start public there, whatever
+that default says. On the web, the Create button alone then makes a public
+notebook, so owners tick "Private notebook" under "Description, color and
+privacy" themselves. Once this release is back, ask owners who turned the
+default on to re-check the notebooks they created in between: those without
+the "Private" badge are public (ADR 0019).
+
 ## Operator commands
 
 The API image runs one-off commands (see "Commands" in `server/README.md`).
@@ -191,9 +199,9 @@ letting traffic in, so deletions made after the backup are applied again.
 Privacy changes and page moves made after the backup aren't replayed, so
 also apply the block from "Blocking `/mcp`" and check it before letting
 traffic in. Then tell account owners the backup's time, and ask them to
-re-check which notebooks are private, to move again any pages they moved
-after it, and to revoke again any API key they revoked after it. Remove the
-block once they have (ADR 0017).
+re-check which notebooks are private and their default for new notebooks,
+to move again any pages they moved after it, and to revoke again any API
+key they revoked after it. Remove the block once they have (ADR 0017).
 
 ## Blocking `/mcp`
 
