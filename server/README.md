@@ -24,16 +24,13 @@ contracts/               OpenAPI and entitlement contract
 
 ## Local development
 
-Requirements: Gleam 1.19+, Erlang/OTP 27+, Docker.
+Requirements: Gleam 1.19+, Erlang/OTP 27+, Docker with the Compose v2 plugin.
 
 ```sh
-# Postgres with pgvector and RustFS (S3); see deploy/docker-compose.yml.
-docker run -d --name libarrie-pg -e POSTGRES_USER=libarrie -e POSTGRES_PASSWORD=libarrie \
-  -e POSTGRES_DB=libarrie -p 5433:5432 pgvector/pgvector:pg17
-docker run -d --name libarrie-s3 -p 8333:8333 -e RUSTFS_ADDRESS=:8333 \
-  -e RUSTFS_ACCESS_KEY=libarrie-dev-access -e RUSTFS_SECRET_KEY=libarrie-dev-secret \
-  -e RUSTFS_CONSOLE_ENABLE=false -e RUSTFS_CORS_ALLOWED_ORIGINS=http://localhost:8080 \
-  rustfs/rustfs:1.0.6
+# Postgres with pgvector (:5433) and RustFS S3 (:8333), as containers
+# libarrie-pg and libarrie-s3. If you still have containers by those names
+# from older instructions, remove them first: docker rm -f libarrie-pg libarrie-s3
+docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 120
 
 export DEV_ISSUER_SECRET=dev-secret INTERNAL_API_TOKEN=internal-dev
 cd server/apps/api
@@ -148,6 +145,8 @@ audience, and let MCP clients register (dynamic registration or client ID
 metadata documents).
 
 ## Tests
+
+With the development stack running (see Local development):
 
 ```sh
 server/scripts/test.sh

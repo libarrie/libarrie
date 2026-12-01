@@ -1,26 +1,37 @@
 # Development stack only (DESIGN.md section 15). Stock upstream images are
 # referenced, not rebuilt or redistributed. The object store is RustFS
 # (Apache-2.0); MinIO and Garage are AGPL and excluded.
+#
+#   docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 120
+#
+# The fixed container names are the ones the test scripts address
+# (`docker exec libarrie-pg`, and test-linux.sh's network). Ports listen on
+# localhost only. The healthchecks pass only once each service is ready to
+# use, so `--wait` returns when the tests can start (CI relies on this).
 name: libarrie-dev
 
 services:
   postgres:
     image: pgvector/pgvector:pg17
+    container_name: libarrie-pg
     environment:
       POSTGRES_USER: libarrie
       POSTGRES_PASSWORD: libarrie
       POSTGRES_DB: libarrie
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "libarrie"]
+      # Over TCP: on first boot the image's init server listens only on the
+      # Unix socket and then restarts, so a socket check can pass too early.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "libarrie"]
       interval: 2s
       retries: 30
 
   objectstore:
     image: rustfs/rustfs:1.0.6
+    container_name: libarrie-s3
     environment:
       RUSTFS_ADDRESS: ":8333"
       RUSTFS_ACCESS_KEY: libarrie-dev-access
@@ -28,9 +39,13 @@ services:
       RUSTFS_CONSOLE_ENABLE: "false"
       RUSTFS_CORS_ALLOWED_ORIGINS: http://localhost:8080
     ports:
-      - "8333:8333"
+      - "127.0.0.1:8333:8333"
     volumes:
       - objects:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/health"]
+      interval: 2s
+      retries: 30
 
 volumes:
   pgdata:
