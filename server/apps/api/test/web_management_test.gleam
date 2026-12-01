@@ -1,10 +1,12 @@
-//// Web management screens: notebook settings, renumbering, page moves,
-//// rescans, deferred processing, exports, permanent deletion and account
-//// deletion with the recent sign-in requirement.
+//// Web management screens: notebook settings, the private badge and the
+//// default for new notebooks, renumbering, page moves, rescans, deferred
+//// processing, exports, permanent deletion and account deletion with the
+//// recent sign-in requirement.
 
 import gleam/dynamic/decode
 import gleam/http
 import gleam/int
+import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
@@ -175,6 +177,139 @@ pub fn private_notebook_setting_test() {
   let assert 412 = stale.status
   let assert True = string.contains(stale.body, "changed since you opened the page")
   let assert True = is_private()
+}
+
+/// How many times `part` appears in `text`.
+fn occurrences(text: String, part: String) -> Int {
+  list.length(string.split(text, part)) - 1
+}
+
+/// The account's settings as `#(auto_process_deferred,
+/// new_notebooks_private)`, read through the API.
+fn api_settings(app: router.App, token: String) -> #(Bool, Bool) {
+  let reply = support.call(app, http.Get, "/v1/settings", token, None, [])
+  #(
+    support.get(reply, ["auto_process_deferred"], decode.bool),
+    support.get(reply, ["new_notebooks_private"], decode.bool),
+  )
+}
+
+pub fn notebook_list_marks_private_notebooks_test() {
+  let #(app, session, _, token, _) = setup("Field notes")
+  support.raise_limits(app, token)
+  let diary = support.notebook(app, token, "Diary")
+  support.set_private(app, token, diary, True)
+  let index = get(app, "/notebooks", session)
+  let assert 200 = index.status
+  let badge = "<span class=\"badge muted\">Private</span>"
+  let cards = string.split(index.body, "<li class=\"card notebook-card\">") |> list.drop(1)
+  let card = fn(name) {
+    let assert Ok(card) =
+      list.find(cards, string.contains(_, "<h2 class=\"notebook-name\" hx-disable>" <> name <> "</h2>"))
+    card
+  }
+  // The private notebook's badge is in its card's link, so the link reads
+  // "Diary Private".
+  let assert Ok(#(link, _)) = string.split_once(card("Diary"), "</a>")
+  let assert True = string.starts_with(link, "<a ")
+  let assert True = string.contains(link, badge)
+  // A public notebook has none.
+  let assert False = string.contains(card("Field notes"), badge)
+  let assert 1 = occurrences(index.body, badge)
+}
+
+pub fn new_notebooks_setting_form_test() {
+  let #(app, session, csrf, token, _) = setup("Field notes")
+  let page = get(app, "/settings", session)
+  let assert 200 = page.status
+  let assert Ok(#(_, form)) = string.split_once(page.body, "action=\"/settings/new-notebooks\"")
+  let assert Ok(#(form, _)) = string.split_once(form, "</form>")
+  let assert True = string.contains(form, "<legend>New notebooks</legend>")
+  let assert True =
+    string.contains(form, "<input name=\"new_notebooks_private\" type=\"checkbox\" value=\"true\">")
+  let assert True = string.contains(form, "Notebooks you create from now on start out private")
+  // A post without a valid CSRF token changes nothing.
+  let assert 403 =
+    post(app, "/settings/new-notebooks", session, "", [#("new_notebooks_private", "true")]).status
+  let assert #(False, False) = api_settings(app, token)
+  let saved = post(app, "/settings/new-notebooks", session, csrf, [#("new_notebooks_private", "true")])
+  let assert 303 = saved.status
+  let assert "/settings?done=settings_saved" = saved.location
+  let assert #(False, True) = api_settings(app, token)
+  // Each box shows its own setting.
+  let shown = get(app, "/settings", session).body
+  let assert True =
+    string.contains(shown, "<input name=\"auto_process_deferred\" type=\"checkbox\" value=\"true\">")
+  let assert True =
+    string.contains(shown, "<input checked name=\"new_notebooks_private\" type=\"checkbox\" value=\"true\">")
+  // Each form changes only its own setting, and an unticked box clears
+  // this one only.
+  let assert 303 =
+    post(app, "/settings/processing", session, csrf, [#("auto_process_deferred", "true")]).status
+  let assert #(True, True) = api_settings(app, token)
+  let assert 303 = post(app, "/settings/new-notebooks", session, csrf, []).status
+  let assert #(True, False) = api_settings(app, token)
+  let shown = get(app, "/settings", session).body
+  let assert True =
+    string.contains(shown, "<input checked name=\"auto_process_deferred\" type=\"checkbox\" value=\"true\">")
+  let assert True =
+    string.contains(shown, "<input name=\"new_notebooks_private\" type=\"checkbox\" value=\"true\">")
+}
+
+pub fn web_create_form_starts_from_the_default_test() {
+  let #(app, session, csrf, token, _) = setup("Field notes")
+  // `setup` made one notebook, and this test makes three more.
+  support.raise_limits(app, token)
+  let create_form = fn() {
+    let index = get(app, "/notebooks", session)
+    let assert Ok(#(_, form)) = string.split_once(index.body, "id=\"create-notebook\"")
+    let assert Ok(#(form, _)) = string.split_once(form, "</form>")
+    form
+  }
+  // With the default off, the box starts unticked.
+  let form = create_form()
+  let assert True = string.contains(form, "name=\"private_shown\"")
+  let assert True = string.contains(form, "<input name=\"private\" type=\"checkbox\" value=\"true\">")
+  // With it on, the box starts ticked.
+  let assert 200 =
+    support.call(
+      app,
+      http.Put,
+      "/v1/settings",
+      token,
+      Some(json.object([#("new_notebooks_private", json.bool(True))])),
+      [],
+    ).status
+  let assert True = string.contains(create_form(), "<input checked name=\"private\" type=\"checkbox\" value=\"true\">")
+  let is_private = fn(name) {
+    let listed =
+      support.get(
+        support.call(app, http.Get, "/v1/notebooks", token, None, []),
+        ["notebooks"],
+        decode.list({
+          use name <- decode.field("name", decode.string)
+          use private <- decode.field("private", decode.bool)
+          decode.success(#(name, private))
+        }),
+      )
+    let assert Ok(private) = list.key_find(listed, name)
+    private
+  }
+  // The form as shown, with the box ticked, makes a private notebook.
+  let assert 200 =
+    post(app, "/notebooks", session, csrf, [
+      #("name", "Diary"),
+      #("private_shown", "1"),
+      #("private", "true"),
+    ]).status
+  let assert True = is_private("Diary")
+  // Unticking the box makes a public one.
+  let assert 200 =
+    post(app, "/notebooks", session, csrf, [#("name", "Shopping"), #("private_shown", "1")]).status
+  let assert False = is_private("Shopping")
+  // A form without the control takes the account's default.
+  let assert 200 = post(app, "/notebooks", session, csrf, [#("name", "Journal")]).status
+  let assert True = is_private("Journal")
 }
 
 pub fn renumber_and_move_pages_test() {

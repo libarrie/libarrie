@@ -64,6 +64,25 @@ fn shows_key_limits(html: String) -> String {
   html
 }
 
+/// The notebook list, checked to show the private Diary's badge next to
+/// its name, so the audit covers it.
+fn shows_private_badge(html: String) -> String {
+  // A setup or markup change must not silently drop it from the audit.
+  let assert True =
+    string.contains(
+      html,
+      "<h2 class=\"notebook-name\" hx-disable>Diary</h2><span class=\"badge muted\">Private</span>",
+    )
+  html
+}
+
+/// The settings page, checked to show the default for new notebooks, so
+/// the audit covers its form.
+fn shows_new_notebook_default(html: String) -> String {
+  let assert True = string.contains(html, "name=\"new_notebooks_private\"")
+  html
+}
+
 /// The page after creating a key, checked to show the new-key card.
 fn shows_new_key(html: String) -> String {
   let assert True = string.contains(html, "id=\"new-key\"")
@@ -209,8 +228,10 @@ pub fn accessibility_snapshots_test() {
               False -> ""
             }
           let html = case name {
+            "notebooks" -> shows_private_badge(render(app, method, path, cookie, csrf, form))
             "notebook-settings" -> open_settings(render(app, method, path, cookie, csrf, form))
             "search" -> shows_both_hits(render(app, method, path, cookie, csrf, form))
+            "settings" -> shows_new_notebook_default(render(app, method, path, cookie, csrf, form))
             "api-keys" -> shows_key_limits(render(app, method, path, cookie, csrf, form))
             "api-key-created" -> shows_new_key(render(app, method, path, cookie, csrf, form))
             _ -> render(app, method, path, cookie, csrf, form)
