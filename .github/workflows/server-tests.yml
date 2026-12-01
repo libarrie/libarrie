@@ -1,0 +1,58 @@
+# Runs every server test suite (server/scripts/test.sh) against the
+# development stack (deploy/docker-compose.yml: Postgres with pgvector and
+# RustFS), with mock OCR and embeddings. The decoder's sandboxed tiers are
+# tested by decoder-x86_64.yml. Paths beyond server/ and the migrations:
+# contracts/ (the API fixture test reads contracts/fixtures/api) and
+# clients/web/static/ (served and rendered by the API). See ADR 0019.
+name: server-tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "server/**"
+      - "database/migrations/**"
+      - "contracts/**"
+      - "clients/web/static/**"
+      - "deploy/docker-compose.yml"
+      - ".github/workflows/server-tests.yml"
+  pull_request:
+    paths:
+      - "server/**"
+      - "database/migrations/**"
+      - "contracts/**"
+      - "clients/web/static/**"
+      - "deploy/docker-compose.yml"
+      - ".github/workflows/server-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          gleam-version: "1.19.1"
+          rebar3-version: "3"
+      # Downloaded Hex packages only; every run compiles from the checkout.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/gleam/hex
+          key: gleam-hex-${{ hashFiles('server/**/manifest.toml') }}
+          restore-keys: gleam-hex-
+      - name: Start the development stack
+        run: docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 120
+      - name: Server tests
+        run: server/scripts/test.sh

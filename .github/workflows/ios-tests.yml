@@ -1,0 +1,41 @@
+# Runs the iOS client's Swift package tests (LibarrieKit and LibarrieUI,
+# built for macOS) with clients/ios/scripts/test.sh. They check the API
+# models against contracts/fixtures/api, so the fixtures are a dependency.
+# Building the iOS app itself in Xcode is libarrie#15. See ADR 0019.
+name: ios-tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "clients/ios/**"
+      - "contracts/fixtures/**"
+      - ".github/workflows/ios-tests.yml"
+  pull_request:
+    paths:
+      - "clients/ios/**"
+      - "contracts/fixtures/**"
+      - ".github/workflows/ios-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  package:
+    # Xcode 26 (Swift 6.2+): the package has only been built with recent
+    # Command Line Tools, so the toolchain is chosen, not left to a default.
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: swift --version
+      - name: Package tests
+        run: clients/ios/scripts/test.sh

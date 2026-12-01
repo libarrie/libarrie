@@ -152,6 +152,10 @@ With the development stack running (see Local development):
 server/scripts/test.sh
 ```
 
+CI runs this suite (`.github/workflows/server-tests.yml`), the web browser
+tests and accessibility audit (`web-tests.yml`) and the Android and iOS
+client tests (`android-tests.yml`, `ios-tests.yml`); see ADR 0019.
+
 On Linux with the real decoder sandbox (via Colima or any Docker host):
 
 ```sh
