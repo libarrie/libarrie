@@ -7,7 +7,7 @@
 import gleam/dynamic/decode
 import gleam/json
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import libarrie/database
 import libarrie/domain/context.{type Context}
@@ -15,6 +15,44 @@ import libarrie/domain/error.{type AppError, db}
 import libarrie/domain/pages
 import libarrie/domain/uploads
 import youid/uuid
+
+pub type Settings {
+  Settings(auto_process_deferred: Bool)
+}
+
+pub fn settings_json(settings: Settings) -> json.Json {
+  json.object([#("auto_process_deferred", json.bool(settings.auto_process_deferred))])
+}
+
+pub fn get(ctx: Context, account_id: String) -> Result(Settings, AppError) {
+  use found <- error.found(database.query_one(
+    ctx.db,
+    "select auto_process_deferred from accounts where id = $1::uuid",
+    [database.text(account_id)],
+    decode.at([0], decode.bool),
+  ))
+  Ok(Settings(found))
+}
+
+pub fn decoder() -> decode.Decoder(Option(Bool)) {
+  decode.optional_field("auto_process_deferred", None, decode.optional(decode.bool), decode.success)
+}
+
+/// `PUT /v1/settings`. Turning it on admits waiting pages on the next
+/// maintenance run (within a minute).
+pub fn update(ctx: Context, account_id: String, enabled: Option(Bool)) -> Result(Settings, AppError) {
+  case enabled {
+    None -> get(ctx, account_id)
+    Some(value) -> {
+      use _ <- db(database.execute(
+        ctx.db,
+        "update accounts set auto_process_deferred = $2 where id = $1::uuid and status = 'active'",
+        [database.text(account_id), database.bool(value)],
+      ))
+      get(ctx, account_id)
+    }
+  }
+}
 
 /// Namespace for deterministic deferred-admission operation IDs.
 fn namespace() -> uuid.Uuid {

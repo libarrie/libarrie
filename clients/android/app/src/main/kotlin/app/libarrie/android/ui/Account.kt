@@ -466,39 +466,22 @@ fun ExportsScreen(container: AppContainer, nav: NavController) {
 
 // Settings ------------------------------------------------------------------------------------
 
-/** The server-side preferences: automatic processing and the default for new notebooks. */
+/** The server-side processing preference. */
 class ServerSettingsViewModel(private val container: AppContainer) : ViewModel() {
     var autoProcessDeferred by mutableStateOf<Boolean?>(null)
-    /** Null until loaded, and from a server older than the setting, which hides its switch. */
-    var newNotebooksPrivate by mutableStateOf<Boolean?>(null)
     var message by mutableStateOf<Message?>(null)
 
     init {
-        viewModelScope.launch {
-            val settings = runCatching { container.services?.api?.settings() }.getOrNull()
-            autoProcessDeferred = settings?.autoProcessDeferred
-            newNotebooksPrivate = settings?.newNotebooksPrivate
-        }
+        viewModelScope.launch { autoProcessDeferred = runCatching { container.services?.api?.settings() }.getOrNull()?.autoProcessDeferred }
     }
 
-    fun setAutoProcessDeferred(value: Boolean) = viewModelScope.launch {
+    fun set(value: Boolean) = viewModelScope.launch {
         val previous = autoProcessDeferred
         autoProcessDeferred = value
         try {
-            autoProcessDeferred = container.services?.api?.updateSettings(autoProcessDeferred = value)?.autoProcessDeferred
+            autoProcessDeferred = container.services?.api?.updateSettings(value)?.autoProcessDeferred
         } catch (e: Exception) {
             autoProcessDeferred = previous
-            message = StatusInfo.Kind.Danger to describe(e)
-        }
-    }
-
-    fun setNewNotebooksPrivate(value: Boolean) = viewModelScope.launch {
-        val previous = newNotebooksPrivate
-        newNotebooksPrivate = value
-        try {
-            newNotebooksPrivate = container.services?.api?.updateSettings(newNotebooksPrivate = value)?.savedNewNotebooksPrivate()
-        } catch (e: Exception) {
-            newNotebooksPrivate = previous
             message = StatusInfo.Kind.Danger to describe(e)
         }
     }
@@ -523,15 +506,8 @@ fun SettingsScreen(container: AppContainer, nav: NavController) {
             item { MessageBanner(server.message) }
             server.autoProcessDeferred?.let { automatic ->
                 item {
-                    SwitchRow("Process pages uploaded for later automatically", automatic) { server.setAutoProcessDeferred(it) }
+                    SwitchRow("Process pages uploaded for later automatically", automatic) { server.set(it) }
                     Text("When processing allowance becomes available, pages you uploaded to process later start on their own. Off: they wait until you choose Process now under Usage.",
-                        style = MaterialTheme.typography.bodySmall)
-                }
-            }
-            server.newNotebooksPrivate?.let { newPrivate ->
-                item {
-                    SwitchRow("Make new notebooks private", newPrivate) { server.setNewNotebooksPrivate(it) }
-                    Text("Notebooks you create from now on start out private, on the web and in up-to-date Libarrie apps. You can still choose when you create one, and notebooks you already have keep their setting. Searches, including an AI agent's, show which pages of a private notebook match, but not the matching text. AI agents connected to Libarrie can see a private notebook's name and page numbers, but can't open its pages. Anything that uses your own sign-in, such as an assistant in your browser, still can. Libarrie still sends its pages to the AI services that transcribe them and make them searchable.",
                         style = MaterialTheme.typography.bodySmall)
                 }
             }

@@ -3,40 +3,14 @@ import SwiftUI
 
 /// Status with words and a symbol, never color alone (section 13).
 struct StatusBadge: View {
-    let label: String
-    let symbol: String
-    let color: Color
-    /// What VoiceOver reads.
-    let spokenLabel: String
-
-    /// A processing status, read as "Status: …".
-    init(status: String) {
-        let (label, symbol, color) = Self.describe(status)
-        self.init(label: label, symbol: symbol, color: color, spokenLabel: "Status: \(label)")
-    }
-
-    /// A badge that isn't a processing status, in the same style, read as
-    /// the word alone.
-    init(_ label: String, symbol: String, color: Color) {
-        self.init(label: label, symbol: symbol, color: color, spokenLabel: label)
-    }
-
-    private init(label: String, symbol: String, color: Color, spokenLabel: String) {
-        self.label = label
-        self.symbol = symbol
-        self.color = color
-        self.spokenLabel = spokenLabel
-    }
-
-    /// Marks a private notebook in the notebook list. It's a notebook
-    /// attribute, not a status, so VoiceOver reads it with its row (ADR 0019).
-    static var privateNotebook: StatusBadge { StatusBadge("Private", symbol: "lock", color: Brand.textMuted) }
+    let status: String
 
     var body: some View {
+        let (label, symbol, color) = Self.describe(status)
         Label(label, systemImage: symbol)
             .font(.caption.weight(.semibold))
             .foregroundStyle(color)
-            .accessibilityLabel(spokenLabel)
+            .accessibilityLabel("Status: \(label)")
     }
 
     static func describe(_ status: String) -> (String, String, Color) {

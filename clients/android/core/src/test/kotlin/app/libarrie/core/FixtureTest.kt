@@ -17,15 +17,12 @@ import app.libarrie.core.api.Operation
 import app.libarrie.core.api.PageDetail
 import app.libarrie.core.api.PageList
 import app.libarrie.core.api.SearchResponse
-import app.libarrie.core.api.ServerSettings
 import app.libarrie.core.api.TrashList
 import app.libarrie.core.api.UploadSession
 import app.libarrie.core.api.Usage
-import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -118,46 +115,7 @@ class FixtureTest {
     }
 
     @Test fun serverSettings() {
-        val settings = decode<ServerSettings>("settings")
-        assertEquals(false, settings.autoProcessDeferred)
-        assertEquals(false, settings.newNotebooksPrivate)
-        assertFalse(settings.newNotebooksStartPrivate)
-        // A server older than the default for new notebooks sends no key.
-        val older = ApiJson.decodeFromString<ServerSettings>("""{"auto_process_deferred":true}""")
-        assertEquals(true, older.autoProcessDeferred)
-        assertNull(older.newNotebooksPrivate)
-        assertFalse(older.newNotebooksStartPrivate)
-        // The rule a new-notebook editor starts from.
-        assertTrue(ApiJson.decodeFromString<ServerSettings>("""{"auto_process_deferred":false,"new_notebooks_private":true}""").newNotebooksStartPrivate)
-    }
-
-    @Test fun eachSettingsSaveSendsOnlyItsSetting() = runBlocking {
-        val sent = mutableListOf<Triple<String, String, String>>()
-        val http = scriptedClient { request ->
-            sent += Triple(request.method, request.url.encodedPath, bodyText(request))
-            fixture("settings")
-        }
-        val api = ApiClient("http://localhost:8080", http, StaticTokens())
-        api.updateSettings(newNotebooksPrivate = true)
-        api.updateSettings(autoProcessDeferred = false)
-        assertEquals(
-            listOf(
-                Triple("PUT", "/v1/settings", """{"new_notebooks_private":true}"""),
-                Triple("PUT", "/v1/settings", """{"auto_process_deferred":false}"""),
-            ),
-            sent,
-        )
-    }
-
-    @Test fun settingsSavesWithoutTheKeyFail() = runBlocking {
-        suspend fun save(answer: String) =
-            ApiClient("http://localhost:8080", scriptedClient { 200 to answer }, StaticTokens()).updateSettings(newNotebooksPrivate = true)
-        assertTrue(save("""{"auto_process_deferred":false,"new_notebooks_private":true}""").savedNewNotebooksPrivate())
-        // An older replica ignores the key and answers without it.
-        val ignored = save("""{"auto_process_deferred":false}""")
-        val error = assertFailsWith<ApiError> { ignored.savedNewNotebooksPrivate() }
-        assertEquals("setting_not_saved", error.code)
-        assertEquals("This server can't save a default for new notebooks yet. Try again later.", error.message)
+        assertEquals(false, decode<app.libarrie.core.api.ServerSettings>("settings").autoProcessDeferred)
     }
 
     @Test fun errors() {

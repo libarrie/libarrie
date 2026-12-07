@@ -1,6 +1,5 @@
-//// Private notebooks over REST (ADR 0017): the flag on notebooks, the
-//// account's default for new notebooks (ADR 0019), and search results that
-//// say where a private page matched but never the text.
+//// Private notebooks over REST (ADR 0017): the flag on notebooks, and search
+//// results that say where a private page matched but never the text.
 
 import gleam/dict
 import gleam/dynamic/decode
@@ -45,7 +44,7 @@ pub fn notebook_private_flag_test() {
   let create = fn(fields) {
     call(app, http.Post, "/v1/notebooks", token, Some(json.object(fields)), [])
   }
-  // With the default off, omitted means not private.
+  // Omitted means not private.
   let a = create([#("name", json.string("A"))])
   let assert 201 = a.status
   let assert False = private_flag(a)
@@ -127,165 +126,6 @@ pub fn notebook_private_flag_test() {
   let assert True = support.get(restored, ["notebook", "private"], decode.bool)
   support.maintain(app, "journal")
   let assert True = private_flag(notebook(app, token, b_id))
-}
-
-/// The account's settings as `#(auto_process_deferred,
-/// new_notebooks_private)`.
-fn settings(reply: support.Reply) -> #(Bool, Bool) {
-  #(
-    support.get(reply, ["auto_process_deferred"], decode.bool),
-    support.get(reply, ["new_notebooks_private"], decode.bool),
-  )
-}
-
-fn put_settings(app: router.App, token: String, fields: List(#(String, json.Json))) -> support.Reply {
-  call(app, http.Put, "/v1/settings", token, Some(json.object(fields)), [])
-}
-
-pub fn new_notebooks_private_setting_test() {
-  let app = support.app()
-  let token = support.user(app)
-  let current = fn() { settings(call(app, http.Get, "/v1/settings", token, None, [])) }
-  // Off by default, next to the existing setting.
-  let assert #(False, False) = current()
-  // Each key changes only its own setting.
-  let on = put_settings(app, token, [#("new_notebooks_private", json.bool(True))])
-  let assert 200 = on.status
-  let assert #(False, True) = settings(on)
-  let both = put_settings(app, token, [#("auto_process_deferred", json.bool(True))])
-  let assert 200 = both.status
-  let assert #(True, True) = settings(both)
-  // Omitted or null leaves a setting unchanged, for either key. With both
-  // on, a decoder that read the existing key's null as false would fail
-  // here too.
-  list.each(
-    [
-      [],
-      [#("new_notebooks_private", json.null())],
-      [#("auto_process_deferred", json.null())],
-    ],
-    fn(fields) {
-      let unchanged = put_settings(app, token, fields)
-      let assert 200 = unchanged.status
-      let assert #(True, True) = settings(unchanged)
-      let assert #(True, True) = current()
-    },
-  )
-  // A value that isn't a boolean is refused and changes nothing.
-  let assert 400 = put_settings(app, token, [#("new_notebooks_private", json.string("yes"))]).status
-  let assert 400 = put_settings(app, token, [#("auto_process_deferred", json.string("yes"))]).status
-  let assert #(True, True) = current()
-  // Clearing one leaves the other on.
-  let off = put_settings(app, token, [#("new_notebooks_private", json.bool(False))])
-  let assert 200 = off.status
-  let assert #(True, False) = settings(off)
-  let assert #(True, False) = current()
-
-  // Existing accounts read false after the migration.
-  let assert "boolean NO false" =
-    support.sql_str(
-      app,
-      "select data_type || ' ' || is_nullable || ' ' || column_default
-       from information_schema.columns
-       where table_schema = current_schema() and table_name = 'accounts'
-         and column_name = 'new_notebooks_private'",
-      [],
-    )
-}
-
-/// An account's notebooks as the list shows them, by name: the flag,
-/// version and `updated_at`.
-fn listed_notebooks(app: router.App, token: String) -> List(#(String, #(Bool, Int, String))) {
-  support.get(
-    call(app, http.Get, "/v1/notebooks", token, None, []),
-    ["notebooks"],
-    decode.list({
-      use name <- decode.field("name", decode.string)
-      use private <- decode.field("private", decode.bool)
-      use version <- decode.field("version", decode.int)
-      use updated_at <- decode.field("updated_at", decode.string)
-      decode.success(#(name, #(private, version, updated_at)))
-    }),
-  )
-  |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
-}
-
-fn flags(notebooks: List(#(String, #(Bool, Int, String)))) -> List(#(String, Bool)) {
-  list.map(notebooks, fn(notebook) {
-    let #(name, #(private, _, _)) = notebook
-    #(name, private)
-  })
-}
-
-pub fn new_notebooks_take_the_account_default_test() {
-  let app = support.app()
-  // One account per default, each with room for the four notebooks below.
-  let off = support.user(app)
-  let on = support.user(app)
-  support.raise_limits(app, off)
-  support.raise_limits(app, on)
-  let assert #(False, True) =
-    settings(put_settings(app, on, [#("new_notebooks_private", json.bool(True))]))
-  // `private` omitted (A), null (B), true (C) and false (D).
-  let create_each = fn(token) {
-    list.map(
-      [
-        #("A", []),
-        #("B", [#("private", json.null())]),
-        #("C", [#("private", json.bool(True))]),
-        #("D", [#("private", json.bool(False))]),
-      ],
-      fn(choice) {
-        let #(name, fields) = choice
-        let created =
-          call(
-            app,
-            http.Post,
-            "/v1/notebooks",
-            token,
-            Some(json.object([#("name", json.string(name)), ..fields])),
-            [],
-          )
-        let assert 201 = created.status
-        #(name, #(str(created, ["id"]), private_flag(created)))
-      },
-    )
-  }
-  let created_off = create_each(off)
-  let created_on = create_each(on)
-  // The default applies only when the request doesn't choose.
-  let off_flags = [#("A", False), #("B", False), #("C", True), #("D", False)]
-  let on_flags = [#("A", True), #("B", True), #("C", True), #("D", False)]
-  let created_flags = fn(created) {
-    list.map(created, fn(notebook) {
-      let #(name, #(_, private)) = notebook
-      #(name, private)
-    })
-  }
-  let assert True = created_flags(created_off) == off_flags
-  let assert True = created_flags(created_on) == on_flags
-  // The lists agree.
-  let assert True = flags(listed_notebooks(app, off)) == off_flags
-  let assert True = flags(listed_notebooks(app, on)) == on_flags
-
-  // PATCH is unchanged: omitted is no change, even with the default on.
-  let assert Ok(#(d, _)) = list.key_find(created_on, "D")
-  let renamed = patch(app, on, d, [#("name", json.string("D2"))], Some(version(notebook(app, on, d))))
-  let assert 200 = renamed.status
-  let assert False = private_flag(renamed)
-
-  // Changing the default changes no existing notebook: every flag,
-  // version and updated_at stays as it was.
-  let before_off = listed_notebooks(app, off)
-  let before_on = listed_notebooks(app, on)
-  let assert True =
-    flags(before_on) == [#("A", True), #("B", True), #("C", True), #("D2", False)]
-  let assert #(False, True) =
-    settings(put_settings(app, off, [#("new_notebooks_private", json.bool(True))]))
-  let assert #(False, False) =
-    settings(put_settings(app, on, [#("new_notebooks_private", json.bool(False))]))
-  let assert True = listed_notebooks(app, off) == before_off
-  let assert True = listed_notebooks(app, on) == before_on
 }
 
 /// Each result's page ID with its sorted keys.

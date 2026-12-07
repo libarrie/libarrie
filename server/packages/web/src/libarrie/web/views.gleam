@@ -6,7 +6,6 @@ import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
-import libarrie/domain/account_settings.{type Settings}
 import libarrie/domain/admin.{type Role, Admin, Owner}
 import libarrie/domain/api_keys.{type ApiKey}
 import libarrie/domain/notebooks.{type Notebook}
@@ -48,17 +47,10 @@ pub fn landing() -> List(Element(a)) {
 
 // Notebooks ---------------------------------------------------------------------------
 
-/// `new_notebooks_private` is the account's default for new notebooks,
-/// which the create form's checkbox starts from (ADR 0019).
-pub fn notebooks_page(
-  items: List(Notebook),
-  new_notebooks_private: Bool,
-  csrf: String,
-  error: Option(String),
-) -> List(Element(a)) {
+pub fn notebooks_page(items: List(Notebook), csrf: String, error: Option(String)) -> List(Element(a)) {
   [
     heading("Notebooks", []),
-    create_notebook_form(new_notebooks_private, csrf, error),
+    create_notebook_form(csrf, error),
     notebook_list(items),
   ]
 }
@@ -75,16 +67,7 @@ pub fn notebook_list(items: List(Notebook)) -> Element(a) {
         list.map(items, fn(nb) {
           html.li([class("card notebook-card")], [
             html.a([attribute.href("/notebooks/" <> nb.id), class("card-link")], [
-              html.div([class("notebook-title")], [
-                swatch(nb.color),
-                user_text(html.h2, "notebook-name", nb.name),
-                // Inside the link, after the heading: the link reads "Diary
-                // Private", and the heading stays the name (ADR 0019).
-                case nb.private {
-                  True -> private_badge()
-                  False -> element.none()
-                },
-              ]),
+              html.div([class("notebook-title")], [swatch(nb.color), user_text(html.h2, "notebook-name", nb.name)]),
             ]),
             case nb.description {
               "" -> element.none()
@@ -106,9 +89,7 @@ fn pages_word(n: Int) -> String {
   }
 }
 
-/// The checkbox starts from the account's default. The form always posts
-/// `private_shown`, so the server reads the box, never its own default.
-pub fn create_notebook_form(new_notebooks_private: Bool, csrf: String, error: Option(String)) -> Element(a) {
+pub fn create_notebook_form(csrf: String, error: Option(String)) -> Element(a) {
   html.form(
     [
       attribute.id("create-notebook"),
@@ -148,7 +129,7 @@ pub fn create_notebook_form(new_notebooks_private: Bool, csrf: String, error: Op
           ),
         ]),
         color_choices(None),
-        private_choice(new_notebooks_private),
+        private_choice(False),
       ]),
       case error {
         Some(message) -> ui.alert("danger", message)
@@ -710,7 +691,7 @@ pub fn usage_page(
 
 pub fn settings_page(
   theme: String,
-  settings: Settings,
+  auto_process_deferred: Bool,
   csrf: String,
   message: Option(#(String, String)),
 ) -> List(Element(a)) {
@@ -751,32 +732,12 @@ pub fn settings_page(
           "auto_process_deferred",
           "true",
           html.text(" Process pages uploaded for later automatically"),
-          settings.auto_process_deferred,
+          auto_process_deferred,
           False,
         ),
         html.p([class("muted small")], [
           html.text(
             "When processing allowance becomes available, pages you uploaded to process later start on their own, using that allowance. Off: they wait until you choose Process now on the Usage page.",
-          ),
-        ]),
-      ]),
-      html.button([attribute.type_("submit"), class("button")], [html.text("Save")]),
-    ]),
-    // Its own form, like Processing, so saving it changes no other setting.
-    html.form([class("card"), attribute.method("post"), attribute.action("/settings/new-notebooks")], [
-      ui.csrf_field(csrf),
-      html.fieldset([], [
-        html.legend([], [html.text("New notebooks")]),
-        checkbox(
-          "new_notebooks_private",
-          "true",
-          html.text(" Make new notebooks private"),
-          settings.new_notebooks_private,
-          False,
-        ),
-        html.p([class("muted small")], [
-          html.text(
-            "Notebooks you create from now on start out private, on the web and in up-to-date Libarrie apps. You can still choose when you create one, and notebooks you already have keep their setting. Searches, including an AI agent's, show which pages of a private notebook match, but not the matching text. AI agents connected to Libarrie can see a private notebook's name and page numbers, but can't open its pages. Anything that uses your own sign-in, such as an assistant in your browser, still can. Libarrie still sends its pages to the AI services that transcribe them and make them searchable.",
           ),
         ]),
       ]),
@@ -1071,7 +1032,10 @@ fn notebook_choices(notebooks: List(Notebook), values: KeyForm) -> Element(a) {
         "notebook_id",
         nb.id,
         html.span([], case nb.private {
-          True -> [html.text(label <> " "), private_badge()]
+          True -> [
+            html.text(label <> " "),
+            html.span([class("badge muted")], [html.text("Private")]),
+          ]
           False -> [html.text(label)]
         }),
         list.contains(values.notebook_ids, nb.id),
@@ -1393,13 +1357,6 @@ fn color_choices(selected: Option(String)) -> Element(a) {
       )
     })
   ])
-}
-
-/// The word that marks a private notebook: in the notebook list (ADR 0019)
-/// and among an API key's notebook choices (ADR 0018). A word, not a color
-/// or an icon alone, so assistive technology reads it with the name.
-fn private_badge() -> Element(a) {
-  html.span([class("badge muted")], [html.text("Private")])
 }
 
 /// The private-notebook checkbox and its `private_shown` marker. The server

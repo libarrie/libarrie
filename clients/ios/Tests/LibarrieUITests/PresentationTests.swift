@@ -54,7 +54,7 @@ import Testing
     }
 
     @Test func editorSendsItsPrivacy() throws {
-        let creating = NotebookEditor(newNotebooksPrivate: false)
+        let creating = NotebookEditor(editing: nil)
         #expect(!creating.isPrivate)
         #expect(creating.input.private == false)
         creating.isPrivate = true
@@ -70,29 +70,6 @@ import Testing
         #expect(renamed.color == "#2f6f9f")
         editing.isPrivate = false
         #expect(editing.input.private == false)
-    }
-
-    @Test func newNotebookEditorStartsFromTheDefault() {
-        let on = NotebookEditor(newNotebooksPrivate: true)
-        #expect(on.isPrivate)
-        #expect(on.input.private == true)
-        #expect(on.name.isEmpty)
-        #expect(on.editing == nil)
-        let off = NotebookEditor(newNotebooksPrivate: false)
-        #expect(!off.isPrivate)
-        #expect(off.input.private == false)
-    }
-
-    @Test func existingNotebooksStartFromTheirOwnFlag() throws {
-        #expect(!NotebookEditor(editing: try notebook(["private": false])).isPrivate)
-        // A notebook from a server older than private notebooks has no flag,
-        // which reads as not private: no badge, and the toggle starts off.
-        let older = try notebook([:])
-        #expect(!older.isPrivate)
-        #expect(!NotebookEditor(editing: older).isPrivate)
-        let diary = try notebook(["private": true])
-        #expect(diary.isPrivate)
-        #expect(NotebookEditor(editing: diary).isPrivate)
     }
 
     @Test func savesThatDidNotMakeANotebookPrivateSaySo() throws {
@@ -121,11 +98,5 @@ import Testing
             #expect(!symbol.isEmpty)
         }
         #expect(StatusBadge.describe("something_new").0 == "something new")
-        #expect(StatusBadge(status: "ready").spokenLabel == "Status: Searchable")
-        // A notebook attribute, not a status: read as the word alone.
-        let badge = StatusBadge.privateNotebook
-        #expect(badge.label == "Private")
-        #expect(!badge.symbol.isEmpty)
-        #expect(badge.spokenLabel == "Private")
     }
 }

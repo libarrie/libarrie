@@ -106,16 +106,9 @@ public final class APIClient: Sendable {
 
     public func settings() async throws -> ServerSettings { try await send("GET", "/v1/settings") }
 
-    // Each updateSettings sends only its own setting, so a save never resets
-    // the other one.
     public func updateSettings(autoProcessDeferred: Bool) async throws -> ServerSettings {
         struct Body: Encodable { var autoProcessDeferred: Bool }
         return try await send("PUT", "/v1/settings", body: Body(autoProcessDeferred: autoProcessDeferred))
-    }
-
-    public func updateSettings(newNotebooksPrivate: Bool) async throws -> ServerSettings {
-        struct Body: Encodable { var newNotebooksPrivate: Bool }
-        return try await send("PUT", "/v1/settings", body: Body(newNotebooksPrivate: newNotebooksPrivate))
     }
 
     /// After purge, an explicit choice to start a new account for this
@@ -159,9 +152,8 @@ public final class APIClient: Sendable {
         public var description: String?
         /// `#RRGGBB`; an empty string clears the color.
         public var color: String?
-        /// Nil is left out: the account's default for new notebooks on
-        /// create (ADR 0019), unchanged on update. It has no default, so
-        /// every caller chooses, and a rename can't drop it.
+        /// Nil is left out: false on create, unchanged on update. It has no
+        /// default, so every caller chooses, and a rename can't drop it.
         public var `private`: Bool?
         public init(name: String? = nil, description: String? = nil, color: String? = nil, private isPrivate: Bool?) {
             self.name = name; self.description = description; self.color = color; self.private = isPrivate

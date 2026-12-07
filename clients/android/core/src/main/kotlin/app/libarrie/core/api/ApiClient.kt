@@ -101,16 +101,8 @@ class ApiClient(val baseUrl: String, private val http: OkHttpClient, private val
     suspend fun me(): Me = send("GET", "/v1/me")
     suspend fun usage(): Usage = send("GET", "/v1/usage")
     suspend fun settings(): ServerSettings = send("GET", "/v1/settings")
-
-    @Serializable private data class SettingsBody(val autoProcessDeferred: Boolean?, val newNotebooksPrivate: Boolean?)
-
-    /**
-     * Sends only the settings it names: a null is left out, so a save never
-     * resets the other setting. Kotlin can't overload two Boolean parameters
-     * by name, hence one function.
-     */
-    suspend fun updateSettings(autoProcessDeferred: Boolean? = null, newNotebooksPrivate: Boolean? = null): ServerSettings =
-        send("PUT", "/v1/settings", encode(SettingsBody(autoProcessDeferred, newNotebooksPrivate)))
+    suspend fun updateSettings(autoProcessDeferred: Boolean): ServerSettings =
+        send("PUT", "/v1/settings", encode(ServerSettings(autoProcessDeferred)))
     suspend fun createAccountAfterPurge(): Me = send("POST", "/v1/accounts")
     suspend fun accountDeletionStatus(): AccountDeletionStatus = send("GET", "/v1/account-deletion")
 
@@ -125,9 +117,8 @@ class ApiClient(val baseUrl: String, private val http: OkHttpClient, private val
 
     /**
      * `color` is `#RRGGBB`; an empty string clears it. A null `private` is
-     * left out: the account's default for new notebooks on create (ADR 0019),
-     * unchanged on update. It has no default, so every caller chooses, and a
-     * rename can't drop it.
+     * left out: false on create, unchanged on update. It has no default, so
+     * every caller chooses, and a rename can't drop it.
      */
     @Serializable
     data class NotebookInput(

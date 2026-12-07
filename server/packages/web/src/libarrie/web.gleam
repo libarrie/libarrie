@@ -12,12 +12,12 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import libarrie/database
-import libarrie/domain/account_settings
 import libarrie/domain/accounts
 import libarrie/domain/admin
 import libarrie/domain/api_keys
 import libarrie/domain/closure
 import libarrie/domain/context
+import libarrie/domain/deferred
 import libarrie/domain/error.{type AppError}
 import libarrie/domain/exports
 import libarrie/domain/moderation
@@ -476,14 +476,10 @@ fn route(web: Web, req: wisp.Request, s: Session) -> wisp.Response {
       }
     }
     ["usage"], Get -> usage(web, req, s)
-    // A failed read is an error page. An unticked box shown for a setting
-    // that is on would turn it off on the next save.
-    ["settings"], Get ->
-      case account_settings.get(web.ctx, account) {
-        Ok(settings) ->
-          ui.page(web, req, shell(req, "Settings", Some(s), "settings"), views.settings_page(ui.theme(req), settings, s.csrf_token, flash(web, req)), 200)
-        Error(e) -> app_error(web, req, s, e)
-      }
+    ["settings"], Get -> {
+      let automatic = deferred.get(web.ctx, account) |> result.map(fn(d) { d.auto_process_deferred }) |> result.unwrap(False)
+      ui.page(web, req, shell(req, "Settings", Some(s), "settings"), views.settings_page(ui.theme(req), automatic, s.csrf_token, flash(web, req)), 200)
+    }
     ["settings", "api-keys"], Get ->
       api_keys_page(web, req, s, None, None, views.default_key_form(), 200)
     // The create form's action before key expiry and notebook limits (ADR
@@ -534,21 +530,7 @@ fn route(web: Web, req: wisp.Request, s: Session) -> wisp.Response {
     ["settings", "processing"], Post -> {
       use form <- with_form(web, req, s)
       let enabled = form_field(form, "auto_process_deferred") == Some("true")
-      let change =
-        account_settings.Change(auto_process_deferred: Some(enabled), new_notebooks_private: None)
-      case account_settings.update(web.ctx, account, change) {
-        Ok(_) -> ui.redirect(web, req, "/settings?done=settings_saved")
-        Error(e) -> app_error(web, req, s, e)
-      }
-    }
-    // Changes only this setting, as processing changes only its own. Older
-    // builds don't route this path, so they answer 404 and change nothing.
-    ["settings", "new-notebooks"], Post -> {
-      use form <- with_form(web, req, s)
-      let private = form_field(form, "new_notebooks_private") == Some("true")
-      let change =
-        account_settings.Change(auto_process_deferred: None, new_notebooks_private: Some(private))
-      case account_settings.update(web.ctx, account, change) {
+      case deferred.update(web.ctx, account, Some(enabled)) {
         Ok(_) -> ui.redirect(web, req, "/settings?done=settings_saved")
         Error(e) -> app_error(web, req, s, e)
       }
@@ -1002,23 +984,19 @@ fn notebooks_index(
   error_message: Option(String),
   status: Int,
 ) -> wisp.Response {
-  let account = s.principal.account_id
-  case notebooks.list(web.ctx.db, account, None, 100), account_settings.get(web.ctx, account) {
-    Ok(items), Ok(settings) ->
+  case notebooks.list(web.ctx.db, s.principal.account_id, None, 100) {
+    Error(e) -> app_error(web, req, s, e)
+    Ok(items) ->
       ui.page(
         web,
         req,
         shell(req, "Notebooks", Some(s), "notebooks"),
         [
           views.notice(flash(web, req)),
-          region(
-            "notebooks-region",
-            views.notebooks_page(items, settings.new_notebooks_private, s.csrf_token, error_message),
-          ),
+          region("notebooks-region", views.notebooks_page(items, s.csrf_token, error_message)),
         ],
         status,
       )
-    Error(e), _ | _, Error(e) -> app_error(web, req, s, e)
   }
 }
 

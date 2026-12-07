@@ -15,13 +15,10 @@ class NotebookDraftTest {
            "numbering_revision":1,"page_count":2,"deleted_at":null$extra}""",
     )
 
-    @Test fun aNewNotebookStartsFromTheAccountDefault() {
-        val off = NotebookDraft.new(private = false)
-        assertEquals(NotebookDraft("", "", "", isPrivate = false), off)
-        assertEquals(false, off.input().private)
-        val on = NotebookDraft.new(private = true)
-        assertEquals(NotebookDraft("", "", "", isPrivate = true), on)
-        assertEquals(true, on.input().private)
+    @Test fun aNewNotebookStartsPublic() {
+        val draft = NotebookDraft.of(null)
+        assertEquals(NotebookDraft("", "", "", isPrivate = false), draft)
+        assertEquals(false, draft.input().private)
     }
 
     @Test fun aPrivateNotebookStaysPrivateWhenRenamed() {

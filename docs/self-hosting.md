@@ -184,10 +184,9 @@ To restore:
 4. Before anyone uses it, replay the journal so deletions made after the
    backup are applied again: `docker compose run --rm api journal-replay`.
 5. Tell everyone with an account the backup's time. Ask them to re-check
-   which notebooks are private and their default for new notebooks
-   (Settings), to move again any pages they moved after it, and to revoke
-   again any API key they revoked after it (Settings → Manage API keys):
-   the restore brings those keys back.
+   which notebooks are private, to move again any pages they moved after
+   it, and to revoke again any API key they revoked after it (Settings →
+   Manage API keys): the restore brings those keys back.
 6. Once they have, remove the `respond` line and run
    `docker compose restart caddy`.
 
@@ -213,14 +212,6 @@ with private notebooks is back (ADR 0017).
 After going back to a release from before API key expiry and notebook
 limits, API keys created since stop working there, so owners create new
 ones (ADR 0018).
-
-Before going back to a release from before the default for new notebooks,
-tell account owners that new notebooks will start public there, whatever
-that default says. On the web, the Create button alone then makes a public
-notebook, so owners tick "Private notebook" under "Description, color and
-privacy" themselves. Once this release is back, ask owners who turned the
-default on to re-check the notebooks they created in between: those without
-the "Private" badge are public (ADR 0019).
 
 Releases before the switch to RustFS bundled SeaweedFS. RustFS can't read
 SeaweedFS's volume, so if you use the bundled store, copy the page images

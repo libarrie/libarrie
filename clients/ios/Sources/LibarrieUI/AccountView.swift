@@ -11,10 +11,8 @@ import SwiftUI
     var message: (Banner.Kind, String)?
     var working = false
     var confirmSignOut = false
-    /// Server-side preferences; nil until loaded. A server older than the
-    /// default for new notebooks never sends it, so that toggle stays hidden.
+    /// Server-side preference; nil until loaded.
     var autoProcessDeferred: Bool?
-    var newNotebooksPrivate: Bool?
 
     init(app: AppModel) { self.app = app }
 
@@ -23,9 +21,7 @@ import SwiftUI
     }
 
     func loadSettings() async {
-        let settings = try? await app.services?.api.settings()
-        autoProcessDeferred = settings?.autoProcessDeferred
-        newNotebooksPrivate = settings?.newNotebooksPrivate
+        autoProcessDeferred = (try? await app.services?.api.settings())?.autoProcessDeferred
     }
 
     func setAutoProcessDeferred(_ value: Bool) async {
@@ -35,17 +31,6 @@ import SwiftUI
             autoProcessDeferred = try await app.services?.api.updateSettings(autoProcessDeferred: value).autoProcessDeferred
         } catch {
             autoProcessDeferred = previous
-            message = (.danger, describe(error))
-        }
-    }
-
-    func setNewNotebooksPrivate(_ value: Bool) async {
-        let previous = newNotebooksPrivate
-        newNotebooksPrivate = value
-        do {
-            newNotebooksPrivate = try await app.services?.api.updateSettings(newNotebooksPrivate: value).savedNewNotebooksPrivate()
-        } catch {
-            newNotebooksPrivate = previous
             message = (.danger, describe(error))
         }
     }
@@ -224,7 +209,6 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            if let (kind, text) = account.message { Banner(kind: kind, text: text) }
             Section("Appearance") {
                 Picker("Theme", selection: $settings.theme) {
                     ForEach(ThemePreference.allCases, id: \.self) { Text($0.label).tag($0) }
@@ -238,15 +222,6 @@ struct SettingsView: View {
                         set: { value in Task { await account.setAutoProcessDeferred(value) } }))
                 } footer: {
                     Text("When processing allowance becomes available, pages you uploaded to process later start on their own. Off: they wait until you choose Process now under Usage.")
-                }
-            }
-            if let newPrivate = account.newNotebooksPrivate {
-                Section {
-                    Toggle("Make new notebooks private", isOn: Binding(
-                        get: { newPrivate },
-                        set: { value in Task { await account.setNewNotebooksPrivate(value) } }))
-                } footer: {
-                    Text("Notebooks you create from now on start out private, on the web and in up-to-date Libarrie apps. You can still choose when you create one, and notebooks you already have keep their setting. Searches, including an AI agent's, show which pages of a private notebook match, but not the matching text. AI agents connected to Libarrie can see a private notebook's name and page numbers, but can't open its pages. Anything that uses your own sign-in, such as an assistant in your browser, still can. Libarrie still sends its pages to the AI services that transcribe them and make them searchable.")
                 }
             }
             Section {
