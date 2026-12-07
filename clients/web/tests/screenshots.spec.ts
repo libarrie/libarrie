@@ -41,7 +41,9 @@ test("capture key screens in light and dark", async ({ page }) => {
   await page.screenshot({ path: "test-results/screens/05-search-light.png" });
   await page.getByRole("link", { name: "Settings" }).click();
   await page.getByLabel("Dark").check();
-  await page.getByRole("button", { name: "Save" }).click();
+  // Settings has a Save button per form; this is the Appearance one.
+  await page.locator("form", { has: page.getByRole("group", { name: "Appearance" }) })
+    .getByRole("button", { name: "Save" }).click();
   await page.getByRole("link", { name: "Search" }).click();
   await page.getByLabel("Search your notes").fill("sample project invoice");
   await page.getByRole("button", { name: "Search" }).click();

@@ -4,6 +4,9 @@ import { defineConfig } from "@playwright/test";
 // the real API and worker started by tests/serve.sh.
 export default defineConfig({
   testDir: "tests",
+  // These read snapshots that scripts/a11y.sh and scripts/screens.sh render
+  // first, and run under their own configs.
+  testIgnore: ["accessibility.spec.ts", "snapshot-screens.spec.ts"],
   timeout: 120_000,
   expect: { timeout: 15_000 },
   workers: 1,

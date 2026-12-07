@@ -1,0 +1,37 @@
+# Runs the Android client's core unit tests (pure Kotlin, no Android SDK)
+# through the Dockerfile's core-test stage, as clients/android/README.md
+# describes. They decode the server's recorded responses, so
+# contracts/fixtures is a dependency. See ADR 0019.
+name: android-tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "clients/android/**"
+      - "contracts/fixtures/**"
+      - ".github/workflows/android-tests.yml"
+  pull_request:
+    paths:
+      - "clients/android/**"
+      - "contracts/fixtures/**"
+      - ".github/workflows/android-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Core unit tests
+        run: docker build -f clients/android/Dockerfile --target core-test .

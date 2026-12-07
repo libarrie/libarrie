@@ -1,0 +1,107 @@
+# Runs the web UI's browser tests (Playwright against the real API and
+# worker, started by clients/web/tests/serve.sh) and the WCAG 2.2 A/AA audit
+# (clients/web/scripts/a11y.sh), in headless Google Chrome, as separate jobs
+# so one failure doesn't hide the other. Both need the server and the
+# development stack (deploy/docker-compose.yml). The audit renders its
+# snapshots with the whole apps/api suite, so contracts/ (the API fixture
+# test) is a dependency too. See ADR 0019.
+name: web-tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "clients/web/**"
+      - "server/**"
+      - "database/migrations/**"
+      - "contracts/**"
+      - "deploy/docker-compose.yml"
+      - ".github/workflows/web-tests.yml"
+  pull_request:
+    paths:
+      - "clients/web/**"
+      - "server/**"
+      - "database/migrations/**"
+      - "contracts/**"
+      - "deploy/docker-compose.yml"
+      - ".github/workflows/web-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The tests drive the runner's installed Google Chrome (channel "chrome").
+  PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          gleam-version: "1.19.1"
+          rebar3-version: "3"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # Downloaded Hex packages only; every run compiles from the checkout.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/gleam/hex
+          key: gleam-hex-${{ hashFiles('server/**/manifest.toml') }}
+          restore-keys: gleam-hex-
+      - name: Start the development stack
+        run: docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 120
+      - name: Install the test dependencies
+        working-directory: clients/web
+        run: npm ci
+      - name: Browser tests
+        working-directory: clients/web
+        run: npx playwright test
+      # Public on this repository: traces must only ever hold synthetic test
+      # data and the throwaway development credentials in tests/serve.sh.
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-traces
+          path: clients/web/test-results/
+          retention-days: 7
+
+  accessibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          gleam-version: "1.19.1"
+          rebar3-version: "3"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # Downloaded Hex packages only; every run compiles from the checkout.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/gleam/hex
+          key: gleam-hex-${{ hashFiles('server/**/manifest.toml') }}
+          restore-keys: gleam-hex-
+      - name: Start the development stack
+        run: docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 120
+      - name: Install the test dependencies
+        working-directory: clients/web
+        run: npm ci
+      - name: Accessibility audit
+        run: clients/web/scripts/a11y.sh

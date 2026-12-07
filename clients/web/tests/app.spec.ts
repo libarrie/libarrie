@@ -54,7 +54,9 @@ test("sign in, upload, process, correct, search and theme", async ({ page }) => 
   // Theme preference is rendered before paint and persists.
   await page.getByRole("link", { name: "Settings" }).click();
   await page.getByLabel("Dark").check();
-  await page.getByRole("button", { name: "Save" }).click();
+  // Settings has a Save button per form; this is the Appearance one.
+  await page.locator("form", { has: page.getByRole("group", { name: "Appearance" }) })
+    .getByRole("button", { name: "Save" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
